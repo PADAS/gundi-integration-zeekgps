@@ -438,3 +438,48 @@ async def test_gundi_error_for_one_vehicle_doesnt_stop_the_others(integration):
     assert list(store[("pull_observations", "no-source")]) == ["UNIT-2"]
     warning = next(c.kwargs for c in log.await_args_list if c.kwargs["level"] == handlers.LogLevel.WARNING)
     assert "History for 1 vehicle (BOAT ONE) wasn't loaded because: Gundi didn't accept its positions" in warning["title"]
+
+
+def test_fecha_with_trailing_z_is_read():
+    assert zeekgps_client._parse_utc("2026-11-30T17:20:49Z") == datetime(2026, 11, 30, 17, 20, 49, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_action_auth_reports_an_unreadable_reply():
+    with mock.patch.object(zeekgps_client, "_post", fake_post({"AutentificaUsuario": b"<html>maintenance"})):
+        result = await handlers.action_auth(None, AuthenticateConfig.parse_obj(AUTH_DATA))
+    assert result["valid_credentials"] is False
+    assert "isn't valid XML" in result["message"]
+
+
+@pytest.mark.asyncio
+async def test_no_positions_for_any_vehicle_is_a_warning(integration):
+    from contextlib import ExitStack
+    send, log, store = mock.AsyncMock(), mock.AsyncMock(), {}
+    replies = fake_post({"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": EMPTY_POSITIONS})
+    with ExitStack() as stack:
+        for p in _pull_patches(replies, send, log, store):
+            stack.enter_context(p)
+        await inspect.unwrap(handlers.action_pull_observations)(integration, PullObservationsConfig(subject_type="boat"))
+    warnings = [c.kwargs["title"] for c in log.await_args_list if c.kwargs["level"] == handlers.LogLevel.WARNING]
+    assert warnings == ["No positions were sent because Zeek GPS returned none for any of the 2 vehicles on the account."]
+
+
+@pytest.mark.asyncio
+async def test_history_stopped_mid_send_is_logged_as_partly_sent(integration):
+    from contextlib import ExitStack
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    stamps = [(now - timedelta(minutes=m)).replace(tzinfo=None).isoformat() for m in range(250, 10, -1)]
+    send, log, store = mock.AsyncMock(), mock.AsyncMock(), {}
+    replies = fake_post({"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": POSITIONS, "Historial": history_reply(*stamps)})
+    with ExitStack() as stack:
+        for p in _pull_patches(replies, send, log, store):
+            stack.enter_context(p)
+        # The send limit passes right after the first batch.
+        clock = iter([0.0, 0.0, 0.0] + [10_000.0] * 50)
+        stack.enter_context(mock.patch.object(handlers, "_clock", lambda: next(clock)))
+        await inspect.unwrap(handlers.action_pull_observations)(integration, PullObservationsConfig(subject_type="boat"))
+    assert send.await_count == 1
+    assert ("pull_observations", "no-source") not in store
+    warning = next(c.kwargs for c in log.await_args_list if c.kwargs["level"] == handlers.LogLevel.WARNING)
+    assert warning["title"].startswith("Only part of the history for 1 vehicle was sent in this run")

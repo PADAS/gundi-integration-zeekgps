@@ -46,6 +46,7 @@ HISTORY_TIME_BUDGET = timedelta(minutes=5)
 # A history send still going at this point stops between batches.
 HISTORY_SEND_LIMIT = timedelta(minutes=7)
 MISSING_VEHICLES_STATE = "missing-vehicles"
+_clock = time.monotonic
 
 
 @action_title("Authentication")
@@ -57,7 +58,7 @@ async def action_auth(integration, action_config: AuthenticateConfig):
             password=action_config.password.get_secret_value(),
             license_key=action_config.license_key.get_secret_value(),
         )
-    except ZeekAuthError as e:
+    except ZeekError as e:  # Includes ZeekAuthError
         return {"valid_credentials": False, "message": str(e)}
     except httpx.HTTPError as e:
         return {"valid_credentials": False, "message": f"Couldn't reach Zeek GPS: {e}"}
@@ -127,6 +128,7 @@ class HistoryResult:
     sent: int = 0
     loaded: List[str] = field(default_factory=list)
     out_of_time: List[str] = field(default_factory=list)
+    partly_sent: List[str] = field(default_factory=list)
     failed: Dict[str, str] = field(default_factory=dict)
     unreadable: int = 0
 
@@ -150,7 +152,7 @@ async def _load_history(
     """
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=days_to_load)
-    started = time.monotonic()
+    started = _clock()
     deadline = started + HISTORY_TIME_BUDGET.total_seconds()
     send_limit = started + HISTORY_SEND_LIMIT.total_seconds()
     semaphore = asyncio.Semaphore(HISTORY_CONCURRENCY)
@@ -159,7 +161,7 @@ async def _load_history(
     async def load(position: ZeekPosition) -> None:
         unit_id = position.unit_id
         async with semaphore:
-            if time.monotonic() > deadline:
+            if _clock() > deadline:
                 result.out_of_time.append(unit_id)
                 return
             try:
@@ -180,12 +182,14 @@ async def _load_history(
                 track.append(position)
             vehicle = vehicles.get(unit_id) or ZeekVehicle(unit_id, unit_id)
             observations = [position_to_observation(p, vehicle, subject_type) for p in track]
+            vehicle_sent = 0
             try:
                 for batch in generate_batches(observations, OBSERVATION_BATCH_SIZE):
-                    if time.monotonic() > send_limit:
-                        result.out_of_time.append(unit_id)
+                    if _clock() > send_limit:
+                        (result.partly_sent if vehicle_sent else result.out_of_time).append(unit_id)
                         return
                     await send_observations_to_gundi(observations=list(batch), integration_id=integration_id)
+                    vehicle_sent += len(batch)
                     result.sent += len(batch)
             except Exception as e:  # Keep the other vehicles going; this one stays unmarked.
                 result.failed[unit_id] = f"Gundi didn't accept its positions ({str(e) or type(e).__name__})"
@@ -228,6 +232,15 @@ async def _log_history(integration_id: str, result: HistoryResult, days: int, ve
             f"loading history took more than {minutes} minutes.",
             LogLevel.WARNING,
             {"vehicles": _names(result.out_of_time, vehicles)},
+        )
+    if result.partly_sent:
+        minutes = int(HISTORY_SEND_LIMIT.total_seconds() // 60)
+        await _log(
+            integration_id,
+            f"Only part of the history for {_plural(len(result.partly_sent), 'vehicle')} was sent in this run "
+            f"because sending history took more than {minutes} minutes.",
+            LogLevel.WARNING,
+            {"vehicles": _names(result.partly_sent, vehicles)},
         )
     if result.failed:
         reasons = sorted(set(result.failed.values()))
@@ -308,6 +321,16 @@ async def action_pull_observations(integration, action_config: PullObservationsC
             integration_id,
             f"Zeek GPS sent {_plural(positions.unreadable, 'latest position')} with a missing or malformed "
             "time, location or vehicle, so they weren't sent.",
+            LogLevel.WARNING,
+        )
+
+    if not positions and not positions.unreadable:
+        # Zeek answers some problems (an expired token, possibly a used-up request
+        # limit) with an empty reply instead of an error.
+        await _log(
+            integration_id,
+            f"No positions were sent because Zeek GPS returned none for any of the "
+            f"{_plural(len(vehicles), 'vehicle')} on the account.",
             LogLevel.WARNING,
         )
 

@@ -108,7 +108,10 @@ _EXTRA_FRACTION = re.compile(r"(\.\d{6})\d+")
 
 def _parse_utc(value: str) -> datetime:
     # Zeek sends naive timestamps in UTC, e.g. 2026-11-30T17:20:49.
-    parsed = datetime.fromisoformat(_EXTRA_FRACTION.sub(r"\1", value.strip()))
+    text = _EXTRA_FRACTION.sub(r"\1", value.strip())
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(text)
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
