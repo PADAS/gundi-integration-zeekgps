@@ -46,6 +46,12 @@ HISTORY_TIME_BUDGET = timedelta(minutes=5)
 # A history send still going at this point stops between batches.
 HISTORY_SEND_LIMIT = timedelta(minutes=7)
 MISSING_VEHICLES_STATE = "missing-vehicles"
+HISTORY_PROGRESS_STATE = "history-progress"
+# After this many failed tries a vehicle's history is given up on.
+HISTORY_MAX_TRIES = 3
+# Marks a vehicle whose history was given up on: older than any real position,
+# so the regular path sends its latest position.
+GIVEN_UP = "1970-01-01T00:00:00+00:00"
 _clock = time.monotonic
 
 
@@ -130,6 +136,7 @@ class HistoryResult:
     out_of_time: List[str] = field(default_factory=list)
     partly_sent: List[str] = field(default_factory=list)
     failed: Dict[str, str] = field(default_factory=dict)
+    given_up: Dict[str, str] = field(default_factory=dict)
     unreadable: int = 0
 
 
@@ -146,17 +153,36 @@ async def _load_history(
     """Send the recent track of vehicles seen for the first time.
 
     A vehicle with no points in that window still gets its latest position sent,
-    so it shows up on the map. Vehicles not started within HISTORY_TIME_BUDGET,
-    and vehicles whose history Zeek didn't send, stay unmarked, so a later run
-    loads them.
+    so it shows up on the map. Progress is saved after every batch, so a run that
+    stops partway carries on from the last position sent instead of starting over.
+    Vehicles not started within HISTORY_TIME_BUDGET stay unmarked for a later run.
+    A vehicle whose history fails HISTORY_MAX_TRIES times is given up on: only its
+    latest position is sent, through the regular path.
     """
     end = datetime.now(timezone.utc)
-    start = end - timedelta(days=days_to_load)
+    window_start = end - timedelta(days=days_to_load)
     started = _clock()
     deadline = started + HISTORY_TIME_BUDGET.total_seconds()
     send_limit = started + HISTORY_SEND_LIMIT.total_seconds()
     semaphore = asyncio.Semaphore(HISTORY_CONCURRENCY)
     result = HistoryResult()
+    progress = await state_manager.get_state(integration_id, PULL_OBSERVATIONS, HISTORY_PROGRESS_STATE)
+
+    async def save_progress() -> None:
+        await state_manager.set_state(integration_id, PULL_OBSERVATIONS, progress, HISTORY_PROGRESS_STATE)
+
+    async def fail(unit_id: str, reason: str) -> None:
+        tries = progress.setdefault(unit_id, {}).get("failures", 0) + 1
+        if tries >= HISTORY_MAX_TRIES:
+            # Hand the vehicle to the regular path, which sends its latest position.
+            progress.pop(unit_id, None)
+            last_sent[unit_id] = GIVEN_UP
+            await state_manager.set_state(integration_id, PULL_OBSERVATIONS, last_sent)
+            result.given_up[unit_id] = reason
+        else:
+            progress[unit_id]["failures"] = tries
+            result.failed[unit_id] = reason
+        await save_progress()
 
     async def load(position: ZeekPosition) -> None:
         unit_id = position.unit_id
@@ -164,40 +190,51 @@ async def _load_history(
             if _clock() > deadline:
                 result.out_of_time.append(unit_id)
                 return
+            sent_until = progress.get(unit_id, {}).get("sent_until")
+            sent_until = datetime.fromisoformat(sent_until) if sent_until else None
             try:
                 track = await get_history(
                     token=session.token,
                     license_key=license_key,
                     client_id=session.client_id,
                     unit_id=unit_id,
-                    start=start,
+                    start=max(window_start, sent_until) if sent_until else window_start,
                     end=end,
                 )
             except (ZeekError, httpx.HTTPError) as e:
-                result.failed[unit_id] = str(e) or type(e).__name__
                 logger.warning("Zeek GPS didn't send the history for unit %s: %r", unit_id, e)
+                await fail(unit_id, str(e) or type(e).__name__)
                 return
             result.unreadable += track.unreadable
             if not track or track[-1].recorded_at < position.recorded_at:
                 track.append(position)
+            if sent_until:
+                track = [p for p in track if p.recorded_at > sent_until]
             vehicle = vehicles.get(unit_id) or ZeekVehicle(unit_id, unit_id)
-            observations = [position_to_observation(p, vehicle, subject_type) for p in track]
             vehicle_sent = 0
-            try:
-                for batch in generate_batches(observations, OBSERVATION_BATCH_SIZE):
-                    if _clock() > send_limit:
-                        (result.partly_sent if vehicle_sent else result.out_of_time).append(unit_id)
-                        return
-                    await send_observations_to_gundi(observations=list(batch), integration_id=integration_id)
-                    vehicle_sent += len(batch)
-                    result.sent += len(batch)
-            except Exception as e:  # Keep the other vehicles going; this one stays unmarked.
-                result.failed[unit_id] = f"Gundi didn't accept its positions ({str(e) or type(e).__name__})"
-                logger.exception("Sending history for unit %s to Gundi failed", unit_id)
-                return
-            # Saved per vehicle, so a run that stops halfway doesn't load the same history twice.
-            last_sent[unit_id] = track[-1].recorded_at.isoformat()
+            for batch in generate_batches(track, OBSERVATION_BATCH_SIZE):
+                batch = list(batch)
+                if _clock() > send_limit:
+                    (result.partly_sent if vehicle_sent else result.out_of_time).append(unit_id)
+                    return
+                try:
+                    await send_observations_to_gundi(
+                        observations=[position_to_observation(p, vehicle, subject_type) for p in batch],
+                        integration_id=integration_id,
+                    )
+                except Exception as e:  # Keep the other vehicles going.
+                    logger.exception("Sending history for unit %s to Gundi failed", unit_id)
+                    await fail(unit_id, f"Gundi didn't accept its positions ({str(e) or type(e).__name__})")
+                    return
+                vehicle_sent += len(batch)
+                result.sent += len(batch)
+                # Saved after every batch, so a run that stops here carries on from this point.
+                progress.setdefault(unit_id, {})["sent_until"] = batch[-1].recorded_at.isoformat()
+                await save_progress()
+            last_sent[unit_id] = (track[-1].recorded_at if track else sent_until).isoformat()
             await state_manager.set_state(integration_id, PULL_OBSERVATIONS, last_sent)
+            if progress.pop(unit_id, None) is not None:
+                await save_progress()
             result.loaded.append(unit_id)
 
     await asyncio.gather(*(load(p) for p in latest))
@@ -251,6 +288,16 @@ async def _log_history(integration_id: str, result: HistoryResult, days: int, ve
             LogLevel.WARNING,
             {"vehicles": _names(list(result.failed), vehicles)},
         )
+    if result.given_up:
+        reasons = sorted(set(result.given_up.values()))
+        await _log(
+            integration_id,
+            f"History for {_plural(len(result.given_up), 'vehicle')} ({_names(list(result.given_up), vehicles)}) "
+            f"wasn't loaded after {HISTORY_MAX_TRIES} tries, so only new positions are sent for them. "
+            f"Last reason: {'; '.join(reasons[:3])}",
+            LogLevel.WARNING,
+            {"vehicles": _names(list(result.given_up), vehicles)},
+        )
     if result.unreadable:
         await _log(
             integration_id,
@@ -296,7 +343,6 @@ async def action_pull_observations(integration, action_config: PullObservationsC
     last_sent = await state_manager.get_state(integration_id, PULL_OBSERVATIONS)
     subject_type = action_config.subject_type.strip()
     first_seen = [p for p in positions if p.unit_id not in last_sent]
-    fresh = _new_positions([p for p in positions if p.unit_id in last_sent], last_sent)
 
     history = HistoryResult()
     if first_seen:
@@ -305,6 +351,12 @@ async def action_pull_observations(integration, action_config: PullObservationsC
             subject_type, action_config.days_to_load, last_sent,
         )
         await _log_history(integration_id, history, action_config.days_to_load, vehicles)
+
+    first_seen_units = {p.unit_id for p in first_seen}
+    fresh = _new_positions(
+        [p for p in positions if p.unit_id in last_sent and (p.unit_id not in first_seen_units or p.unit_id in history.given_up)],
+        last_sent,
+    )
 
     observations = [
         position_to_observation(p, vehicles.get(p.unit_id) or ZeekVehicle(p.unit_id, p.unit_id), subject_type)

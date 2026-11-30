@@ -483,3 +483,64 @@ async def test_history_stopped_mid_send_is_logged_as_partly_sent(integration):
     assert ("pull_observations", "no-source") not in store
     warning = next(c.kwargs for c in log.await_args_list if c.kwargs["level"] == handlers.LogLevel.WARNING)
     assert warning["title"].startswith("Only part of the history for 1 vehicle was sent in this run")
+
+
+def _stamps(minutes_ago):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    return [(now - timedelta(minutes=m)).replace(tzinfo=None).isoformat() for m in minutes_ago]
+
+
+async def _run_pull(integration, replies, store, send=None, log=None, extra=()):
+    from contextlib import ExitStack
+    send = send or mock.AsyncMock()
+    log = log or mock.AsyncMock()
+    with ExitStack() as stack:
+        for p in _pull_patches(fake_post(replies), send, log, store):
+            stack.enter_context(p)
+        for p in extra:
+            stack.enter_context(p)
+        result = await inspect.unwrap(handlers.action_pull_observations)(integration, PullObservationsConfig(subject_type="boat"))
+    return result, send, log
+
+
+@pytest.mark.asyncio
+async def test_stopped_history_saves_progress_and_the_next_run_carries_on(integration):
+    stamps = _stamps(range(300, 10, -1))  # 290 points: two batches of 200 and 90
+    latest = POSITIONS.replace(b"2026-11-30T17:20:49", _stamps([5])[0].encode())
+    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": latest, "Historial": history_reply(*stamps)}
+    store = {}
+
+    # First run: the send limit passes after the first batch.
+    clock = iter([0.0, 0.0, 0.0] + [10_000.0] * 50)
+    first, send, _ = await _run_pull(integration, replies, store, extra=[mock.patch.object(handlers, "_clock", lambda: next(clock))])
+    assert first["observations_sent"] == 200
+    assert store[("pull_observations", "history-progress")] == {"UNIT-1": {"sent_until": f"{stamps[199]}+00:00"}}
+    assert ("pull_observations", "no-source") not in store
+
+    # Second run: only what's after the saved point, plus the latest position.
+    second, send, _ = await _run_pull(integration, replies, store)
+    sent = [o["recorded_at"] for call in send.await_args_list for o in call.kwargs["observations"]]
+    assert sent == [f"{s}+00:00" for s in stamps[200:]] + [f"{_stamps([5])[0]}+00:00"]
+    assert store[("pull_observations", "history-progress")] == {}
+    assert store[("pull_observations", "no-source")] == {"UNIT-1": f"{_stamps([5])[0]}+00:00"}
+
+
+@pytest.mark.asyncio
+async def test_failing_history_is_given_up_after_three_tries(integration):
+    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": POSITIONS, "Historial": b"not xml"}
+    store = {}
+    for attempt in (1, 2):
+        result, send, _ = await _run_pull(integration, replies, store)
+        assert result["observations_sent"] == 0
+        assert store[("pull_observations", "history-progress")] == {"UNIT-1": {"failures": attempt}}
+
+    result, send, log = await _run_pull(integration, replies, store)
+    # The latest position goes through the regular path, and later runs don't ask for history again.
+    assert result["observations_sent"] == 1
+    assert store[("pull_observations", "no-source")] == {"UNIT-1": "2026-11-30T17:20:49+00:00"}
+    assert store[("pull_observations", "history-progress")] == {}
+    warning = next(c.kwargs for c in log.await_args_list if c.kwargs["level"] == handlers.LogLevel.WARNING)
+    assert warning["title"].startswith("History for 1 vehicle (BOAT ONE) wasn't loaded after 3 tries")
+
+    result, send, _ = await _run_pull(integration, replies, store)
+    assert result["observations_sent"] == 0
