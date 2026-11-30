@@ -8,28 +8,39 @@ from app.actions.core import (
     PullActionConfiguration,
 )
 from app.services.errors import ConfigurationNotFound
-from app.services.utils import GlobalUISchemaOptions, find_config_for_action
+from app.services.utils import (
+    FieldWithUIOptions,
+    GlobalUISchemaOptions,
+    UIOptions,
+    find_config_for_action,
+)
 
 
 class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
     """Zeek GPS account sign-in."""
 
-    username: str = pydantic.Field(
+    username: str = FieldWithUIOptions(
         ...,
         title="Username",
-        description="Username of the Zeek GPS account.",
+        description="The username you use to sign in to Zeek GPS.",
+        examples=["field.team"],
+        ui_options=UIOptions(placeholder="e.g. field.team"),
     )
-    password: pydantic.SecretStr = pydantic.Field(
+    password: pydantic.SecretStr = FieldWithUIOptions(
         ...,
         title="Password",
-        description="Password of the Zeek GPS account.",
+        description="The password of that Zeek GPS account.",
+        examples=["••••••••"],
         format="password",
+        ui_options=UIOptions(placeholder="Your Zeek GPS password"),
     )
-    license_key: pydantic.SecretStr = pydantic.Field(
+    license_key: pydantic.SecretStr = FieldWithUIOptions(
         ...,
         title="License Key",
-        description="API license key that Zeek GPS gives the account.",
+        description="The API license key Zeek GPS gives the account. Ask Zeek GPS support if you don't have one.",
+        examples=["ABCD1234EFGH56"],
         format="password",
+        ui_options=UIOptions(placeholder="e.g. ABCD1234EFGH56"),
     )
 
     ui_global_options = GlobalUISchemaOptions(
@@ -40,10 +51,13 @@ class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
 class PullObservationsConfig(PullActionConfiguration):
     """Latest vehicle positions from Zeek GPS."""
 
-    subject_type: str = pydantic.Field(
-        "vehicle",
+    subject_type: str = FieldWithUIOptions(
+        ...,
         title="Subject Type",
-        description="Kind of vehicle the devices are on, for example vehicle or boat.",
+        description="What the GPS devices are on. EarthRanger shows every tracked item as this type.",
+        examples=["boat"],
+        min_length=1,
+        ui_options=UIOptions(placeholder="e.g. boat"),
     )
 
     ui_global_options = GlobalUISchemaOptions(

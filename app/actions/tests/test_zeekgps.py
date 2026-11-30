@@ -192,3 +192,36 @@ async def test_pull_observations_sends_new_positions_once(integration):
     # UNIT-2 sent no position, which is logged on each run.
     assert log.await_count == 2
     assert "1 of 2 vehicles" in log.await_args.kwargs["title"]
+
+
+def test_subject_type_is_required_and_suggests_boat():
+    schema = PullObservationsConfig.schema()
+    assert "subject_type" in schema["required"]
+    assert schema["properties"]["subject_type"]["examples"] == ["boat"]
+    with pytest.raises(ValueError):
+        PullObservationsConfig()
+    with pytest.raises(ValueError):
+        PullObservationsConfig(subject_type="")
+
+
+@pytest.mark.parametrize("model", [AuthenticateConfig, PullObservationsConfig])
+def test_own_fields_have_title_description_and_example(model):
+    properties = model.schema()["properties"]
+    own_fields = set(properties) - {"run_on_schedule"}
+    assert own_fields
+    for name in own_fields:
+        assert properties[name]["title"], name
+        assert properties[name]["description"], name
+        assert properties[name]["examples"], name
+
+
+@pytest.mark.parametrize(
+    "action, title",
+    [
+        (handlers.action_auth, "Authentication"),
+        (handlers.action_pull_observations, "Fetch Vehicle Positions from Zeek GPS"),
+    ],
+)
+def test_actions_have_portal_title_and_description(action, title):
+    assert action.action_title == title
+    assert action.action_description
