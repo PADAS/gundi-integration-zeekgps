@@ -12,7 +12,7 @@ from app.actions.configurations import (
     PullObservationsConfig,
     get_auth_config,
 )
-from app.actions.core import action_description, action_title
+from app.actions.core import action_title
 from app.actions.zeekgps_client import (
     ZeekAuthError,
     ZeekPosition,
@@ -35,10 +35,6 @@ PULL_OBSERVATIONS = "pull_observations"
 
 
 @action_title("Authentication")
-@action_description(
-    "Signs in to Zeek GPS with the username, password and license key, "
-    "and shows the account name and how many vehicles it has."
-)
 async def action_auth(integration, action_config: AuthenticateConfig):
     """Check the Zeek GPS sign-in and count the account's vehicles."""
     try:
@@ -97,10 +93,6 @@ def _new_positions(positions: List[ZeekPosition], last_sent: Dict[str, str]) -> 
 # Every 10 minutes: one sign-in plus one positions call per run is about
 # 9,000 requests a month, well inside the 18,500 a Zeek license allows.
 @action_title("Fetch Vehicle Positions from Zeek GPS")
-@action_description(
-    "Every 10 minutes, fetches the latest position of every vehicle on the Zeek GPS account "
-    "and sends the new ones to Gundi, with speed, heading, ignition, odometer and event code."
-)
 @crontab_schedule("*/10 * * * *")
 @activity_logger()
 async def action_pull_observations(integration, action_config: PullObservationsConfig):

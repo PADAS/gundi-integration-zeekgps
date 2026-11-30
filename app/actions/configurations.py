@@ -17,7 +17,7 @@ from app.services.utils import (
 
 
 class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
-    """Zeek GPS account sign-in."""
+    """Signs in to Zeek GPS with the username, password and license key, and shows the account name and how many vehicles it has."""
 
     username: str = FieldWithUIOptions(
         ...,
@@ -49,7 +49,7 @@ class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
 
 
 class PullObservationsConfig(PullActionConfiguration):
-    """Latest vehicle positions from Zeek GPS."""
+    """Every 10 minutes, fetches the latest position of every vehicle on the Zeek GPS account and sends the new ones to Gundi, with speed, heading, ignition, odometer and event code."""
 
     subject_type: str = FieldWithUIOptions(
         ...,
@@ -61,7 +61,7 @@ class PullObservationsConfig(PullActionConfiguration):
     )
 
     ui_global_options = GlobalUISchemaOptions(
-        order=["subject_type"],
+        order=["subject_type", "run_on_schedule"],
     )
 
 

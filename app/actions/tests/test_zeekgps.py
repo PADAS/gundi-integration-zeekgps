@@ -222,6 +222,18 @@ def test_own_fields_have_title_description_and_example(model):
         (handlers.action_pull_observations, "Fetch Vehicle Positions from Zeek GPS"),
     ],
 )
-def test_actions_have_portal_title_and_description(action, title):
+def test_actions_have_portal_title(action, title):
     assert action.action_title == title
-    assert action.action_description
+
+
+@pytest.mark.parametrize("model", [AuthenticateConfig, PullObservationsConfig])
+def test_settings_have_portal_description(model):
+    # The portal shows the settings class docstring as the action's description.
+    assert len(model.schema()["description"]) > 40
+
+
+@pytest.mark.parametrize("model", [AuthenticateConfig, PullObservationsConfig])
+def test_form_order_lists_every_field(model):
+    # The portal refuses to draw a form whose ui:order leaves a field out.
+    order = model.ui_schema()["ui:order"]
+    assert set(order) == set(model.schema()["properties"])
