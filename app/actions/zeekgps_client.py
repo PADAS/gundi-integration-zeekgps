@@ -139,7 +139,11 @@ async def authenticate(
         # Zeek answers with an empty (nil) reply when it doesn't recognize the account.
         raise ZeekAuthError("Zeek GPS didn't recognize the username, password or license key.")
     if status != AUTH_STATUS_OK or token in ("", "0"):
-        raise ZeekAuthError(f"Zeek GPS refused the sign-in with status {status}.", status=status)
+        raise ZeekAuthError(
+            f"Zeek GPS refused the sign-in with status {status}. Check the username, password "
+            "and license key, and that the Zeek GPS account is active and has API access.",
+            status=status,
+        )
 
     vehicles = []
     for vehicle in _iter_local(root, "Vehiculo"):

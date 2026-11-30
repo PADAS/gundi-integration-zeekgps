@@ -209,8 +209,8 @@ async def test_pull_observations_sends_new_positions_once(integration):
     # First run: the history load and UNIT-2's missing position; second run: UNIT-2 again.
     titles = [call.kwargs["title"] for call in log.await_args_list]
     assert len(titles) == 3
-    assert "1 vehicles seen for the first time" in titles[0]
-    assert "1 of 2 vehicles" in titles[-1]
+    assert "for 1 vehicle seen for the first time" in titles[0]
+    assert "for 1 vehicle (BOAT TWO)" in titles[-1]
 
 
 def test_subject_type_is_required_and_suggests_boat():
@@ -322,3 +322,76 @@ def test_days_to_load_is_a_slider_from_1_to_7_starting_at_3():
     assert PullObservationsConfig.ui_schema()["days_to_load"]["ui:widget"] == "range"
     with pytest.raises(ValueError):
         PullObservationsConfig(subject_type="boat", days_to_load=8)
+
+
+def _pull_patches(replies, send, log, store):
+    async def get_state(integration_id, action_id, source_id="no-source"):
+        return dict(store.get(action_id, {}))
+
+    async def set_state(integration_id, action_id, state, source_id="no-source"):
+        store[action_id] = dict(state)
+
+    return [
+        mock.patch.object(zeekgps_client, "_post", replies),
+        mock.patch.object(handlers, "send_observations_to_gundi", send),
+        mock.patch.object(handlers, "log_action_activity", log),
+        mock.patch.object(handlers.state_manager, "get_state", get_state),
+        mock.patch.object(handlers.state_manager, "set_state", set_state),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_history_out_of_time_is_left_for_a_later_run(integration):
+    from contextlib import ExitStack
+    send, log, store = mock.AsyncMock(), mock.AsyncMock(), {}
+    replies = fake_post({"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": POSITIONS, "Historial": EMPTY_POSITIONS})
+    with ExitStack() as stack:
+        for p in _pull_patches(replies, send, log, store):
+            stack.enter_context(p)
+        stack.enter_context(mock.patch.object(handlers, "HISTORY_TIME_BUDGET", handlers.timedelta(seconds=-1)))
+        result = await inspect.unwrap(handlers.action_pull_observations)(integration, PullObservationsConfig(subject_type="boat"))
+
+    assert result["observations_sent"] == 0
+    assert store == {}
+    warning = next(c.kwargs for c in log.await_args_list if c.kwargs["level"] == handlers.LogLevel.WARNING)
+    assert "History for 1 vehicle wasn't loaded in this run" in warning["title"]
+    assert warning["data"] == {"vehicles": "BOAT ONE"}
+
+
+@pytest.mark.asyncio
+async def test_history_zeek_error_is_logged_and_retried_later(integration):
+    from contextlib import ExitStack
+    send, log, store = mock.AsyncMock(), mock.AsyncMock(), {}
+    replies = fake_post({"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": POSITIONS, "Historial": b"not xml"})
+    with ExitStack() as stack:
+        for p in _pull_patches(replies, send, log, store):
+            stack.enter_context(p)
+        result = await inspect.unwrap(handlers.action_pull_observations)(integration, PullObservationsConfig(subject_type="boat"))
+
+    assert result["observations_sent"] == 0
+    assert store == {}
+    warning = next(c.kwargs for c in log.await_args_list if c.kwargs["level"] == handlers.LogLevel.WARNING)
+    assert warning["title"].startswith("Zeek GPS didn't send the history for 1 vehicle (BOAT ONE) because: ")
+    assert "isn't valid XML" in warning["title"]
+
+
+@pytest.mark.asyncio
+async def test_account_without_vehicles_logs_a_warning(integration):
+    from contextlib import ExitStack
+    no_vehicles = AUTH_OK.replace(b"<Unidad>UNIT-1</Unidad>", b"<Unidad></Unidad>").replace(b"<Unidad>UNIT-2</Unidad>", b"<Unidad></Unidad>")
+    send, log, store = mock.AsyncMock(), mock.AsyncMock(), {}
+    with ExitStack() as stack:
+        for p in _pull_patches(fake_post({"AutentificaUsuario": no_vehicles}), send, log, store):
+            stack.enter_context(p)
+        result = await inspect.unwrap(handlers.action_pull_observations)(integration, PullObservationsConfig(subject_type="boat"))
+
+    assert result == {"vehicles": 0, "positions_received": 0, "observations_sent": 0}
+    assert "TEST ACCOUNT has no vehicles" in log.await_args.kwargs["title"]
+    send.assert_not_awaited()
+
+
+def test_plural_and_names():
+    vehicles = {f"U{i}": handlers.ZeekVehicle(f"U{i}", f"BOAT {i}") for i in range(12)}
+    assert handlers._plural(1, "vehicle") == "1 vehicle"
+    assert handlers._plural(105443, "position") == "105,443 positions"
+    assert handlers._names(list(vehicles), vehicles) == ", ".join(f"BOAT {i}" for i in range(10)) + " and 2 more"

@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List
 
@@ -16,6 +18,7 @@ from app.actions.configurations import (
 from app.actions.core import action_title
 from app.actions.zeekgps_client import (
     ZeekAuthError,
+    ZeekError,
     ZeekPosition,
     ZeekVehicle,
     ZeekSession,
@@ -37,6 +40,9 @@ OBSERVATION_BATCH_SIZE = 200
 PULL_OBSERVATIONS = "pull_observations"
 # How many vehicles get their history loaded at the same time on a first run.
 HISTORY_CONCURRENCY = 5
+# Vehicles whose history hasn't started by then are left for a later run, which
+# keeps a first run well inside the runner's 9-minute limit per action.
+HISTORY_TIME_BUDGET = timedelta(minutes=5)
 
 
 @action_title("Authentication")
@@ -95,12 +101,30 @@ def _new_positions(positions: List[ZeekPosition], last_sent: Dict[str, str]) -> 
     return fresh
 
 
+def _plural(count: int, word: str) -> str:
+    return f"{count:,} {word}" if count == 1 else f"{count:,} {word}s"
+
+
+def _names(unit_ids: List[str], vehicles: Dict[str, ZeekVehicle], limit: int = 10) -> str:
+    names = [vehicles[u].name if u in vehicles else u for u in unit_ids]
+    shown = ", ".join(names[:limit])
+    return shown if len(names) <= limit else f"{shown} and {len(names) - limit} more"
+
+
 async def _send(observations: List[dict], integration_id: str) -> int:
     sent = 0
     for batch in generate_batches(observations, OBSERVATION_BATCH_SIZE):
         await send_observations_to_gundi(observations=list(batch), integration_id=integration_id)
         sent += len(batch)
     return sent
+
+
+@dataclass
+class HistoryResult:
+    sent: int = 0
+    loaded: List[str] = field(default_factory=list)
+    out_of_time: List[str] = field(default_factory=list)
+    failed: Dict[str, str] = field(default_factory=dict)
 
 
 async def _load_history(
@@ -112,36 +136,90 @@ async def _load_history(
     subject_type: str,
     days_to_load: int,
     last_sent: Dict[str, str],
-) -> int:
+) -> HistoryResult:
     """Send the recent track of vehicles seen for the first time.
 
     A vehicle with no points in that window still gets its latest position sent,
-    so it shows up on the map.
+    so it shows up on the map. Vehicles not started within HISTORY_TIME_BUDGET,
+    and vehicles whose history Zeek didn't send, stay unmarked, so a later run
+    loads them.
     """
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=days_to_load)
+    deadline = time.monotonic() + HISTORY_TIME_BUDGET.total_seconds()
     semaphore = asyncio.Semaphore(HISTORY_CONCURRENCY)
+    result = HistoryResult()
 
-    async def load(position: ZeekPosition) -> int:
+    async def load(position: ZeekPosition) -> None:
+        unit_id = position.unit_id
         async with semaphore:
-            track = await get_history(
-                token=session.token,
-                license_key=license_key,
-                client_id=session.client_id,
-                unit_id=position.unit_id,
-                start=start,
-                end=end,
-            )
+            if time.monotonic() > deadline:
+                result.out_of_time.append(unit_id)
+                return
+            try:
+                track = await get_history(
+                    token=session.token,
+                    license_key=license_key,
+                    client_id=session.client_id,
+                    unit_id=unit_id,
+                    start=start,
+                    end=end,
+                )
+            except (ZeekError, httpx.HTTPError) as e:
+                result.failed[unit_id] = str(e) or type(e).__name__
+                logger.warning("Zeek GPS didn't send the history for unit %s: %r", unit_id, e)
+                return
             if not track or track[-1].recorded_at < position.recorded_at:
                 track.append(position)
-            vehicle = vehicles.get(position.unit_id) or ZeekVehicle(position.unit_id, position.unit_id)
-            sent = await _send([position_to_observation(p, vehicle, subject_type) for p in track], integration_id)
+            vehicle = vehicles.get(unit_id) or ZeekVehicle(unit_id, unit_id)
+            result.sent += await _send([position_to_observation(p, vehicle, subject_type) for p in track], integration_id)
             # Saved per vehicle, so a run that stops halfway doesn't load the same history twice.
-            last_sent[position.unit_id] = track[-1].recorded_at.isoformat()
+            last_sent[unit_id] = track[-1].recorded_at.isoformat()
             await state_manager.set_state(integration_id, PULL_OBSERVATIONS, last_sent)
-            return sent
+            result.loaded.append(unit_id)
 
-    return sum(await asyncio.gather(*(load(p) for p in latest)))
+    await asyncio.gather(*(load(p) for p in latest))
+    return result
+
+
+async def _log(integration_id: str, title: str, level: LogLevel, data: dict = None) -> None:
+    logger.log(logging.WARNING if level == LogLevel.WARNING else logging.INFO, title)
+    await log_action_activity(
+        integration_id=integration_id,
+        action_id=PULL_OBSERVATIONS,
+        title=title,
+        level=level,
+        data=data,
+    )
+
+
+async def _log_history(integration_id: str, result: HistoryResult, days: int, vehicles: Dict[str, ZeekVehicle]) -> None:
+    if result.loaded:
+        await _log(
+            integration_id,
+            f"Loaded the last {_plural(days, 'day')} of positions for {_plural(len(result.loaded), 'vehicle')} "
+            f"seen for the first time, {_plural(result.sent, 'position')} in all.",
+            LogLevel.INFO,
+            {"vehicles": _names(result.loaded, vehicles), "positions_sent": result.sent},
+        )
+    if result.out_of_time:
+        minutes = int(HISTORY_TIME_BUDGET.total_seconds() // 60)
+        await _log(
+            integration_id,
+            f"History for {_plural(len(result.out_of_time), 'vehicle')} wasn't loaded in this run because "
+            f"loading history took more than {minutes} minutes.",
+            LogLevel.WARNING,
+            {"vehicles": _names(result.out_of_time, vehicles)},
+        )
+    if result.failed:
+        reasons = sorted(set(result.failed.values()))
+        await _log(
+            integration_id,
+            f"Zeek GPS didn't send the history for {_plural(len(result.failed), 'vehicle')} "
+            f"({_names(list(result.failed), vehicles)}) because: {'; '.join(reasons[:3])}",
+            LogLevel.WARNING,
+            {"vehicles": _names(list(result.failed), vehicles)},
+        )
 
 
 # Every 10 minutes: one sign-in plus one positions call per run is about
@@ -162,6 +240,14 @@ async def action_pull_observations(integration, action_config: PullObservationsC
         license_key=license_key,
     )
     vehicles = {v.unit_id: v for v in session.vehicles}
+    if not vehicles:
+        await _log(
+            integration_id,
+            f"No positions were fetched because the Zeek GPS account {session.client_name} has no vehicles.",
+            LogLevel.WARNING,
+        )
+        return {"vehicles": 0, "positions_received": 0, "observations_sent": 0}
+
     positions = await get_latest_positions(
         token=session.token,
         license_key=license_key,
@@ -174,21 +260,13 @@ async def action_pull_observations(integration, action_config: PullObservationsC
     first_seen = [p for p in positions if p.unit_id not in last_sent]
     fresh = _new_positions([p for p in positions if p.unit_id in last_sent], last_sent)
 
-    history_sent = 0
+    history = HistoryResult()
     if first_seen:
-        history_sent = await _load_history(
+        history = await _load_history(
             integration_id, session, license_key, first_seen, vehicles,
             subject_type, action_config.days_to_load, last_sent,
         )
-        await log_action_activity(
-            integration_id=integration_id,
-            action_id=PULL_OBSERVATIONS,
-            title=(
-                f"Loaded the last {action_config.days_to_load} days of positions for "
-                f"{len(first_seen)} vehicles seen for the first time ({history_sent} positions)."
-            ),
-            level=LogLevel.INFO,
-        )
+        await _log_history(integration_id, history, action_config.days_to_load, vehicles)
 
     observations = [
         position_to_observation(p, vehicles.get(p.unit_id) or ZeekVehicle(p.unit_id, p.unit_id), subject_type)
@@ -200,19 +278,21 @@ async def action_pull_observations(integration, action_config: PullObservationsC
             last_sent[position.unit_id] = position.recorded_at.isoformat()
         await state_manager.set_state(integration_id, PULL_OBSERVATIONS, last_sent)
 
-    if len(positions) < len(vehicles):
-        await log_action_activity(
-            integration_id=integration_id,
-            action_id=PULL_OBSERVATIONS,
-            title=(
-                f"Zeek GPS didn't send a position for {len(vehicles) - len(positions)} of "
-                f"{len(vehicles)} vehicles because they haven't reported a valid location yet."
-            ),
-            level=LogLevel.INFO,
+    missing = [u for u in vehicles if u not in {p.unit_id for p in positions}]
+    if missing:
+        await _log(
+            integration_id,
+            f"Zeek GPS didn't send a position for {_plural(len(missing), 'vehicle')} "
+            f"({_names(missing, vehicles)}) because they haven't reported a valid location yet.",
+            LogLevel.INFO,
         )
 
+    logger.info(
+        "Zeek GPS pull for integration %s: %d vehicles, %d latest positions, %d observations sent",
+        integration_id, len(vehicles), len(positions), sent + history.sent,
+    )
     return {
         "vehicles": len(vehicles),
         "positions_received": len(positions),
-        "observations_sent": sent + history_sent,
+        "observations_sent": sent + history.sent,
     }
