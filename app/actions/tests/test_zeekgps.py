@@ -621,3 +621,42 @@ async def test_state_writes_land_in_order(integration):
         await pull(integration, PullObservationsConfig(subject_type="boat"))
 
     assert set(store[("pull_observations", "no-source")]) == {"UNIT-1", "UNIT-2"}
+
+
+@pytest.mark.asyncio
+async def test_regular_batches_are_saved_one_by_one(integration):
+    """If a later batch of new positions fails, the accepted ones aren't sent again."""
+    ns = "http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/"
+    units = [f"UNIT-{i}" for i in range(250)]
+    vehicles_xml = "".join(f"<Vehiculo><Unidad>{u}</Unidad><Descripcion>{u}</Descripcion></Vehiculo>" for u in units)
+    auth = AUTH_OK.split(b"<Vehiculos", 1)[0] + (
+        f'<Vehiculos xmlns="http://cmovil.coordenada.info/CMovilAutentificacionWS/">{vehicles_xml}</Vehiculos>'
+        '<Estatus xmlns="http://cmovil.coordenada.info/CMovilAutentificacionWS/">1</Estatus></UsuarioAutorizado>'
+    ).encode()
+
+    def latest(stamp):
+        points = "".join(
+            f'<Ubicacion><Latitud xmlns="{ns}">2408964</Latitud><Longitud xmlns="{ns}">-11019984</Longitud>'
+            f'<Unidad xmlns="{ns}">{u}</Unidad><Fecha xmlns="{ns}">{stamp}</Fecha></Ubicacion>'
+            for u in units
+        )
+        return f'<ArrayOfUbicacion xmlns="http://cmovil.coordenada.info/CMovilApi3WS/">{points}</ArrayOfUbicacion>'.encode()
+
+    # Every vehicle is already known, so all 250 new positions go through the regular path.
+    store = {("pull_observations", "no-source"): {u: "2026-11-30T17:00:00+00:00" for u in units}}
+    calls = []
+
+    async def send(observations, integration_id):
+        calls.append(len(observations))
+        if len(calls) == 2:
+            raise RuntimeError("sensors API is down")
+
+    replies = {"AutentificaUsuario": auth, "UltimasUbicaciones": latest("2026-11-30T17:10:00")}
+    with pytest.raises(RuntimeError):
+        await _run_pull(integration, replies, store, send=send)
+    saved = store[("pull_observations", "no-source")]
+    assert sum(v == "2026-11-30T17:10:00+00:00" for v in saved.values()) == 200
+
+    calls.clear()
+    result, _, _ = await _run_pull(integration, replies, store, send=mock.AsyncMock())
+    assert result["observations_sent"] == 50

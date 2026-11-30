@@ -124,14 +124,6 @@ def _names(unit_ids: List[str], vehicles: Dict[str, ZeekVehicle], limit: int = 1
     return shown if len(names) <= limit else f"{shown} and {len(names) - limit} more"
 
 
-async def _send(observations: List[dict], integration_id: str) -> int:
-    sent = 0
-    for batch in generate_batches(observations, OBSERVATION_BATCH_SIZE):
-        await send_observations_to_gundi(observations=list(batch), integration_id=integration_id)
-        sent += len(batch)
-    return sent
-
-
 @dataclass
 class HistoryResult:
     sent: int = 0
@@ -379,13 +371,20 @@ async def action_pull_observations(integration, action_config: PullObservationsC
         last_sent,
     )
 
-    observations = [
-        position_to_observation(p, vehicles.get(p.unit_id) or ZeekVehicle(p.unit_id, p.unit_id), subject_type)
-        for p in fresh
-    ]
-    sent = await _send(observations, integration_id)
-    if fresh:
-        for position in fresh:
+    sent = 0
+    for batch in generate_batches(fresh, OBSERVATION_BATCH_SIZE):
+        batch = list(batch)
+        await send_observations_to_gundi(
+            observations=[
+                position_to_observation(p, vehicles.get(p.unit_id) or ZeekVehicle(p.unit_id, p.unit_id), subject_type)
+                for p in batch
+            ],
+            integration_id=integration_id,
+        )
+        sent += len(batch)
+        # Saved after every accepted batch, so a later batch failing doesn't
+        # make the next run send this one again.
+        for position in batch:
             last_sent[position.unit_id] = position.recorded_at.isoformat()
         await state_manager.set_state(integration_id, PULL_OBSERVATIONS, last_sent)
 
