@@ -6,7 +6,7 @@ XML, which is what this client uses. It has no dependency on Gundi code.
 
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
 import httpx
@@ -183,6 +183,10 @@ async def get_latest_positions(
         {"token": token, "licencia": license_key, "cliente": client_id, "unidades": unit_ids},
         timeout,
     )
+    return _parse_positions(content)
+
+
+def _parse_positions(content: bytes, unit_id: Optional[str] = None) -> List[ZeekPosition]:
     root = _parse_xml(content)
     positions = []
     for location in _iter_local(root, "Ubicacion"):
@@ -190,7 +194,7 @@ async def get_latest_positions(
         try:
             positions.append(
                 ZeekPosition(
-                    unit_id=p["Unidad"],
+                    unit_id=p.get("Unidad") or unit_id or p["Unidad"],
                     recorded_at=_parse_utc(p["Fecha"]),
                     latitude=convert_coordinate(int(p["Latitud"])),
                     longitude=convert_coordinate(int(p["Longitud"])),
@@ -204,3 +208,39 @@ async def get_latest_positions(
         except (KeyError, ValueError) as e:
             raise ZeekError(f"Zeek GPS sent a position that can't be read: {e!r}") from e
     return positions
+
+
+# Historial doesn't read fechaini/fechafin as UTC (asking for 07:00-08:00 returned
+# points stamped 18:00 UTC), so the request window is padded on both sides and
+# the reply is trimmed to the asked window using each point's UTC Fecha.
+HISTORY_WINDOW_PADDING = timedelta(days=1)
+
+
+async def get_history(
+    token: str,
+    license_key: str,
+    client_id: str,
+    unit_id: str,
+    start: datetime,
+    end: datetime,
+    base_url: str = DEFAULT_BASE_URL,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> List[ZeekPosition]:
+    """Get every position one unit reported between start and end (UTC), oldest first."""
+    padded_start = (start - HISTORY_WINDOW_PADDING).astimezone(timezone.utc).replace(tzinfo=None)
+    padded_end = (end + HISTORY_WINDOW_PADDING).astimezone(timezone.utc).replace(tzinfo=None)
+    content = await _post(
+        base_url,
+        "Historial",
+        {
+            "token": token,
+            "licencia": license_key,
+            "cliente": client_id,
+            "unidad": unit_id,
+            "fechaini": padded_start.isoformat(timespec="seconds"),
+            "fechafin": padded_end.isoformat(timespec="seconds"),
+        },
+        timeout,
+    )
+    positions = [p for p in _parse_positions(content, unit_id=unit_id) if start <= p.recorded_at <= end]
+    return sorted(positions, key=lambda p: p.recorded_at)

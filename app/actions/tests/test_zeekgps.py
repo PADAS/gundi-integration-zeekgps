@@ -1,6 +1,6 @@
 import inspect
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 
@@ -55,7 +55,24 @@ POSITIONS = b"""<?xml version="1.0" encoding="utf-8"?>
   </Ubicacion>
 </ArrayOfUbicacion>"""
 
+EMPTY_POSITIONS = b"""<?xml version="1.0" encoding="utf-8"?>
+<ArrayOfUbicacion xmlns="http://cmovil.coordenada.info/CMovilApi3WS/" />"""
+
 AUTH_DATA = {"username": "user", "password": "secret", "license_key": "LIC-1"}
+
+
+def history_reply(*stamps):
+    """An Historial reply with one point per UTC timestamp, like Zeek sends it (no Unidad)."""
+    ns = "http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/"
+    points = "".join(
+        f'<Ubicacion><Latitud xmlns="{ns}">2408964</Latitud><Longitud xmlns="{ns}">-11019984</Longitud>'
+        f'<Fecha xmlns="{ns}">{stamp}</Fecha><Velocidad xmlns="{ns}">5</Velocidad></Ubicacion>'
+        for stamp in stamps
+    )
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<ArrayOfUbicacion xmlns="http://cmovil.coordenada.info/CMovilApi3WS/">{points}</ArrayOfUbicacion>'
+    ).encode()
 
 
 def fake_post(replies):
@@ -160,7 +177,7 @@ async def test_pull_observations_sends_new_positions_once(integration):
     send = mock.AsyncMock()
     log = mock.AsyncMock()
     pull = inspect.unwrap(handlers.action_pull_observations)
-    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": POSITIONS}
+    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": POSITIONS, "Historial": EMPTY_POSITIONS}
     with mock.patch.object(zeekgps_client, "_post", fake_post(replies)), \
             mock.patch.object(handlers, "send_observations_to_gundi", send), \
             mock.patch.object(handlers, "log_action_activity", log), \
@@ -189,9 +206,11 @@ async def test_pull_observations_sends_new_positions_once(integration):
         },
     }
     assert store["pull_observations"] == {"UNIT-1": "2026-11-30T17:20:49+00:00"}
-    # UNIT-2 sent no position, which is logged on each run.
-    assert log.await_count == 2
-    assert "1 of 2 vehicles" in log.await_args.kwargs["title"]
+    # First run: the history load and UNIT-2's missing position; second run: UNIT-2 again.
+    titles = [call.kwargs["title"] for call in log.await_args_list]
+    assert len(titles) == 3
+    assert "1 vehicles seen for the first time" in titles[0]
+    assert "1 of 2 vehicles" in titles[-1]
 
 
 def test_subject_type_is_required_and_suggests_boat():
@@ -237,3 +256,69 @@ def test_form_order_lists_every_field(model):
     # The portal refuses to draw a form whose ui:order leaves a field out.
     order = model.ui_schema()["ui:order"]
     assert set(order) == set(model.schema()["properties"])
+
+
+@pytest.mark.asyncio
+async def test_get_history_trims_to_the_window_and_pads_the_request():
+    calls = []
+
+    async def _post(base_url, method, data, timeout):
+        calls.append(data)
+        return history_reply("2026-11-27T23:59:00", "2026-11-28T10:00:00", "2026-11-29T08:00:00", "2026-11-30T00:01:00")
+
+    start = datetime(2026, 11, 28, tzinfo=timezone.utc)
+    end = datetime(2026, 11, 30, tzinfo=timezone.utc)
+    with mock.patch.object(zeekgps_client, "_post", _post):
+        track = await zeekgps_client.get_history("123", "LIC-1", "7001", "UNIT-1", start, end)
+
+    assert [p.recorded_at.isoformat() for p in track] == ["2026-11-28T10:00:00+00:00", "2026-11-29T08:00:00+00:00"]
+    assert all(p.unit_id == "UNIT-1" for p in track)
+    assert calls[0]["fechaini"] == "2026-11-27T00:00:00"
+    assert calls[0]["fechafin"] == "2026-12-01T00:00:00"
+
+
+@pytest.mark.asyncio
+async def test_first_run_loads_history_then_only_new_positions(integration):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    in_window = [(now - timedelta(days=d)).replace(tzinfo=None).isoformat() for d in (2, 1)]
+    too_old = (now - timedelta(days=5)).replace(tzinfo=None).isoformat()
+    latest_stamp = (now - timedelta(minutes=5)).replace(tzinfo=None).isoformat()
+    latest = POSITIONS.replace(b"2026-11-30T17:20:49", latest_stamp.encode())
+    replies = {
+        "AutentificaUsuario": AUTH_OK,
+        "UltimasUbicaciones": latest,
+        "Historial": history_reply(too_old, *in_window),
+    }
+    store = {}
+
+    async def get_state(integration_id, action_id, source_id="no-source"):
+        return dict(store.get(action_id, {}))
+
+    async def set_state(integration_id, action_id, state, source_id="no-source"):
+        store[action_id] = dict(state)
+
+    send = mock.AsyncMock()
+    pull = inspect.unwrap(handlers.action_pull_observations)
+    config = PullObservationsConfig(subject_type="boat", days_to_load=3)
+    with mock.patch.object(zeekgps_client, "_post", fake_post(replies)), \
+            mock.patch.object(handlers, "send_observations_to_gundi", send), \
+            mock.patch.object(handlers, "log_action_activity", mock.AsyncMock()), \
+            mock.patch.object(handlers.state_manager, "get_state", get_state), \
+            mock.patch.object(handlers.state_manager, "set_state", set_state):
+        first = await pull(integration, config)
+        second = await pull(integration, config)
+
+    # Two history points inside the 3 days plus the latest position; the 5-day-old point is left out.
+    assert first["observations_sent"] == 3
+    sent = [o["recorded_at"] for o in send.await_args_list[0].kwargs["observations"]]
+    assert sent == [f"{s}+00:00" for s in (*in_window, latest_stamp)]
+    assert store["pull_observations"] == {"UNIT-1": f"{latest_stamp}+00:00"}
+    assert second["observations_sent"] == 0
+
+
+def test_days_to_load_is_a_slider_from_1_to_7_starting_at_3():
+    field = PullObservationsConfig.schema()["properties"]["days_to_load"]
+    assert (field["default"], field["minimum"], field["maximum"]) == (3, 1, 7)
+    assert PullObservationsConfig.ui_schema()["days_to_load"]["ui:widget"] == "range"
+    with pytest.raises(ValueError):
+        PullObservationsConfig(subject_type="boat", days_to_load=8)

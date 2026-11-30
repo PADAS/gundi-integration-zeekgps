@@ -49,7 +49,7 @@ class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
 
 
 class PullObservationsConfig(PullActionConfiguration):
-    """Every 10 minutes, fetches the latest position of every vehicle on the Zeek GPS account and sends the new ones to Gundi, with speed, heading, ignition, odometer and event code."""
+    """Every 10 minutes, fetches the latest position of every vehicle on the Zeek GPS account and sends the new ones to Gundi, with speed, heading, ignition, odometer and event code. The first time a vehicle is seen, its recent track is loaded too."""
 
     subject_type: str = FieldWithUIOptions(
         ...,
@@ -59,9 +59,21 @@ class PullObservationsConfig(PullActionConfiguration):
         min_length=1,
         ui_options=UIOptions(placeholder="e.g. boat"),
     )
+    days_to_load: int = FieldWithUIOptions(
+        3,
+        ge=1,
+        le=7,
+        title="Days to Load on First Run",
+        description=(
+            "The first time a vehicle is seen, its track from this many days back is loaded. "
+            "After that, only new positions are sent."
+        ),
+        examples=[3],
+        ui_options=UIOptions(widget="range"),
+    )
 
     ui_global_options = GlobalUISchemaOptions(
-        order=["subject_type", "run_on_schedule"],
+        order=["subject_type", "days_to_load", "run_on_schedule"],
     )
 
 
