@@ -45,6 +45,9 @@ HISTORY_CONCURRENCY = 5
 HISTORY_TIME_BUDGET = timedelta(minutes=5)
 # A history send still going at this point stops between batches.
 HISTORY_SEND_LIMIT = timedelta(minutes=7)
+# No history send runs past this point (all three limits count from the start of
+# the action), leaving time to save progress and send the latest positions.
+HISTORY_HARD_STOP = timedelta(minutes=8)
 MISSING_VEHICLES_STATE = "missing-vehicles"
 HISTORY_PROGRESS_STATE = "history-progress"
 # After this many failed tries a vehicle's history is given up on.
@@ -149,6 +152,7 @@ async def _load_history(
     subject_type: str,
     days_to_load: int,
     last_sent: Dict[str, str],
+    run_started: float,
 ) -> HistoryResult:
     """Send the recent track of vehicles seen for the first time.
 
@@ -161,15 +165,23 @@ async def _load_history(
     """
     end = datetime.now(timezone.utc)
     window_start = end - timedelta(days=days_to_load)
-    started = _clock()
-    deadline = started + HISTORY_TIME_BUDGET.total_seconds()
-    send_limit = started + HISTORY_SEND_LIMIT.total_seconds()
+    deadline = run_started + HISTORY_TIME_BUDGET.total_seconds()
+    send_limit = run_started + HISTORY_SEND_LIMIT.total_seconds()
+    hard_stop = run_started + HISTORY_HARD_STOP.total_seconds()
     semaphore = asyncio.Semaphore(HISTORY_CONCURRENCY)
     result = HistoryResult()
     progress = await state_manager.get_state(integration_id, PULL_OBSERVATIONS, HISTORY_PROGRESS_STATE)
+    # Writes to the shared state keys go one at a time, each taking its snapshot
+    # inside the lock, so an older snapshot can't land after a newer one.
+    write_lock = asyncio.Lock()
 
     async def save_progress() -> None:
-        await state_manager.set_state(integration_id, PULL_OBSERVATIONS, progress, HISTORY_PROGRESS_STATE)
+        async with write_lock:
+            await state_manager.set_state(integration_id, PULL_OBSERVATIONS, progress, HISTORY_PROGRESS_STATE)
+
+    async def save_last_sent() -> None:
+        async with write_lock:
+            await state_manager.set_state(integration_id, PULL_OBSERVATIONS, last_sent)
 
     async def fail(unit_id: str, reason: str) -> None:
         tries = progress.setdefault(unit_id, {}).get("failures", 0) + 1
@@ -177,7 +189,7 @@ async def _load_history(
             # Hand the vehicle to the regular path, which sends its latest position.
             progress.pop(unit_id, None)
             last_sent[unit_id] = GIVEN_UP
-            await state_manager.set_state(integration_id, PULL_OBSERVATIONS, last_sent)
+            await save_last_sent()
             result.given_up[unit_id] = reason
         else:
             progress[unit_id]["failures"] = tries
@@ -214,14 +226,22 @@ async def _load_history(
             vehicle_sent = 0
             for batch in generate_batches(track, OBSERVATION_BATCH_SIZE):
                 batch = list(batch)
-                if _clock() > send_limit:
+                now = _clock()
+                if now > send_limit:
                     (result.partly_sent if vehicle_sent else result.out_of_time).append(unit_id)
                     return
                 try:
-                    await send_observations_to_gundi(
-                        observations=[position_to_observation(p, vehicle, subject_type) for p in batch],
-                        integration_id=integration_id,
+                    await asyncio.wait_for(
+                        send_observations_to_gundi(
+                            observations=[position_to_observation(p, vehicle, subject_type) for p in batch],
+                            integration_id=integration_id,
+                        ),
+                        timeout=max(hard_stop - now, 0),
                     )
+                except asyncio.TimeoutError:
+                    # Out of time, not a failure: the saved progress lets a later run carry on.
+                    (result.partly_sent if vehicle_sent else result.out_of_time).append(unit_id)
+                    return
                 except Exception as e:  # Keep the other vehicles going.
                     logger.exception("Sending history for unit %s to Gundi failed", unit_id)
                     await fail(unit_id, f"Gundi didn't accept its positions ({str(e) or type(e).__name__})")
@@ -232,7 +252,7 @@ async def _load_history(
                 progress.setdefault(unit_id, {})["sent_until"] = batch[-1].recorded_at.isoformat()
                 await save_progress()
             last_sent[unit_id] = (track[-1].recorded_at if track else sent_until).isoformat()
-            await state_manager.set_state(integration_id, PULL_OBSERVATIONS, last_sent)
+            await save_last_sent()
             if progress.pop(unit_id, None) is not None:
                 await save_progress()
             result.loaded.append(unit_id)
@@ -315,6 +335,7 @@ async def _log_history(integration_id: str, result: HistoryResult, days: int, ve
 @activity_logger()
 async def action_pull_observations(integration, action_config: PullObservationsConfig):
     """Send the latest position of every vehicle on the Zeek GPS account to Gundi."""
+    run_started = _clock()
     integration_id = str(integration.id)
     auth_config = get_auth_config(integration)
     license_key = auth_config.license_key.get_secret_value()
@@ -348,7 +369,7 @@ async def action_pull_observations(integration, action_config: PullObservationsC
     if first_seen:
         history = await _load_history(
             integration_id, session, license_key, first_seen, vehicles,
-            subject_type, action_config.days_to_load, last_sent,
+            subject_type, action_config.days_to_load, last_sent, run_started,
         )
         await _log_history(integration_id, history, action_config.days_to_load, vehicles)
 

@@ -1,4 +1,6 @@
+import asyncio
 import inspect
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -506,7 +508,8 @@ async def _run_pull(integration, replies, store, send=None, log=None, extra=()):
 @pytest.mark.asyncio
 async def test_stopped_history_saves_progress_and_the_next_run_carries_on(integration):
     stamps = _stamps(range(300, 10, -1))  # 290 points: two batches of 200 and 90
-    latest = POSITIONS.replace(b"2026-11-30T17:20:49", _stamps([5])[0].encode())
+    latest_stamp = _stamps([5])[0]  # read the clock once, so the assertions can't drift past it
+    latest = POSITIONS.replace(b"2026-11-30T17:20:49", latest_stamp.encode())
     replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": latest, "Historial": history_reply(*stamps)}
     store = {}
 
@@ -520,9 +523,9 @@ async def test_stopped_history_saves_progress_and_the_next_run_carries_on(integr
     # Second run: only what's after the saved point, plus the latest position.
     second, send, _ = await _run_pull(integration, replies, store)
     sent = [o["recorded_at"] for call in send.await_args_list for o in call.kwargs["observations"]]
-    assert sent == [f"{s}+00:00" for s in stamps[200:]] + [f"{_stamps([5])[0]}+00:00"]
+    assert sent == [f"{s}+00:00" for s in stamps[200:]] + [f"{latest_stamp}+00:00"]
     assert store[("pull_observations", "history-progress")] == {}
-    assert store[("pull_observations", "no-source")] == {"UNIT-1": f"{_stamps([5])[0]}+00:00"}
+    assert store[("pull_observations", "no-source")] == {"UNIT-1": f"{latest_stamp}+00:00"}
 
 
 @pytest.mark.asyncio
@@ -544,3 +547,77 @@ async def test_failing_history_is_given_up_after_three_tries(integration):
 
     result, send, _ = await _run_pull(integration, replies, store)
     assert result["observations_sent"] == 0
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"Unidad": "", "Latitud": "2408964"},  # no vehicle id
+        {"Latitud": "2460000"},  # 60 minutes
+        {"Latitud": "9900000"},  # 99 degrees
+        {"Longitud": "-19000000"},  # 190 degrees
+    ],
+)
+def test_impossible_records_are_unreadable(fields):
+    base = {"Unidad": "UNIT-1", "Fecha": "2026-11-30T17:20:49", "Latitud": "2408964", "Longitud": "-11019984"}
+    with pytest.raises(ValueError):
+        zeekgps_client._position({**base, **fields}, None)
+
+
+def test_history_record_without_unidad_uses_the_requested_unit():
+    p = zeekgps_client._position({"Fecha": "2026-11-30T17:20:49", "Latitud": "2408964", "Longitud": "-11019984"}, "UNIT-9")
+    assert p.unit_id == "UNIT-9"
+
+
+@pytest.mark.asyncio
+async def test_slow_gundi_send_stops_at_the_hard_stop_and_resumes_later(integration):
+    stamps = _stamps(range(300, 10, -1))
+    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": POSITIONS, "Historial": history_reply(*stamps)}
+    calls = []
+
+    async def send(observations, integration_id):
+        calls.append(len(observations))
+        if len(calls) == 2:
+            await asyncio.sleep(10)  # hangs past the hard stop
+
+    store = {}
+    with mock.patch.object(handlers, "HISTORY_HARD_STOP", handlers.timedelta(seconds=0.05)), \
+            mock.patch.object(handlers, "HISTORY_SEND_LIMIT", handlers.timedelta(seconds=30)):
+        result, _, log = await _run_pull(integration, replies, store, send=send)
+
+    assert calls[:2] == [200, 90]
+    assert store[("pull_observations", "history-progress")] == {"UNIT-1": {"sent_until": f"{stamps[199]}+00:00"}}
+    warning = next(c.kwargs for c in log.await_args_list if c.kwargs["level"] == handlers.LogLevel.WARNING)
+    assert warning["title"].startswith("Only part of the history for 1 vehicle was sent in this run")
+
+
+@pytest.mark.asyncio
+async def test_state_writes_land_in_order(integration):
+    """A slow earlier write can't overwrite a later one."""
+    stamps_by_unit = {}
+    two_positions = POSITIONS.replace(
+        b"</ArrayOfUbicacion>",
+        POSITIONS.split(b"<ArrayOfUbicacion", 1)[1].split(b">", 1)[1].replace(b"UNIT-1", b"UNIT-2"),
+    )
+    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": two_positions, "Historial": EMPTY_POSITIONS}
+    store, writes = {}, []
+
+    async def get_state(integration_id, action_id, source_id="no-source"):
+        return dict(store.get((action_id, source_id), {}))
+
+    async def set_state(integration_id, action_id, state, source_id="no-source"):
+        snapshot = json.loads(json.dumps(state))
+        if not writes:
+            await asyncio.sleep(0.05)  # the first write is slow
+        writes.append(snapshot)
+        store[(action_id, source_id)] = snapshot
+
+    pull = inspect.unwrap(handlers.action_pull_observations)
+    with mock.patch.object(zeekgps_client, "_post", fake_post(replies)), \
+            mock.patch.object(handlers, "send_observations_to_gundi", mock.AsyncMock()), \
+            mock.patch.object(handlers, "log_action_activity", mock.AsyncMock()), \
+            mock.patch.object(handlers.state_manager, "get_state", get_state), \
+            mock.patch.object(handlers.state_manager, "set_state", set_state):
+        await pull(integration, PullObservationsConfig(subject_type="boat"))
+
+    assert set(store[("pull_observations", "no-source")]) == {"UNIT-1", "UNIT-2"}

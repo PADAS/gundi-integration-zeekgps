@@ -99,6 +99,8 @@ def convert_coordinate(value: int) -> float:
     digits = str(abs(int(value)))
     degrees = int(digits[:-5] or 0)
     minutes = int(digits[-5:]) / 1000
+    if minutes >= 60:
+        raise ValueError(f"coordinate {value} has {minutes} minutes")
     return sign * (degrees + minutes / 60)
 
 
@@ -207,11 +209,19 @@ async def get_latest_positions(
 
 
 def _position(p: Dict[str, str], unit_id: Optional[str]) -> ZeekPosition:
+    """Raises ValueError (or KeyError) for a record with a missing or impossible field."""
+    resolved_unit = p.get("Unidad") or unit_id
+    if not resolved_unit:
+        raise ValueError("position has no vehicle id")
+    latitude = convert_coordinate(int(p["Latitud"]))
+    longitude = convert_coordinate(int(p["Longitud"]))
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        raise ValueError(f"position {latitude}, {longitude} is outside the globe")
     return ZeekPosition(
-        unit_id=p.get("Unidad") or unit_id or p["Unidad"],
+        unit_id=resolved_unit,
         recorded_at=_parse_utc(p["Fecha"]),
-        latitude=convert_coordinate(int(p["Latitud"])),
-        longitude=convert_coordinate(int(p["Longitud"])),
+        latitude=latitude,
+        longitude=longitude,
         speed=_optional_number(p.get("Velocidad"), float),
         heading=_optional_number(p.get("DefOrientacion"), int),
         ignition=p.get("Ignicion") or None,
