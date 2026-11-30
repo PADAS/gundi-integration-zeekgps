@@ -43,6 +43,9 @@ HISTORY_CONCURRENCY = 5
 # Vehicles whose history hasn't started by then are left for a later run, which
 # keeps a first run well inside the runner's 9-minute limit per action.
 HISTORY_TIME_BUDGET = timedelta(minutes=5)
+# A history send still going at this point stops between batches.
+HISTORY_SEND_LIMIT = timedelta(minutes=7)
+MISSING_VEHICLES_STATE = "missing-vehicles"
 
 
 @action_title("Authentication")
@@ -125,6 +128,7 @@ class HistoryResult:
     loaded: List[str] = field(default_factory=list)
     out_of_time: List[str] = field(default_factory=list)
     failed: Dict[str, str] = field(default_factory=dict)
+    unreadable: int = 0
 
 
 async def _load_history(
@@ -146,7 +150,9 @@ async def _load_history(
     """
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=days_to_load)
-    deadline = time.monotonic() + HISTORY_TIME_BUDGET.total_seconds()
+    started = time.monotonic()
+    deadline = started + HISTORY_TIME_BUDGET.total_seconds()
+    send_limit = started + HISTORY_SEND_LIMIT.total_seconds()
     semaphore = asyncio.Semaphore(HISTORY_CONCURRENCY)
     result = HistoryResult()
 
@@ -169,10 +175,22 @@ async def _load_history(
                 result.failed[unit_id] = str(e) or type(e).__name__
                 logger.warning("Zeek GPS didn't send the history for unit %s: %r", unit_id, e)
                 return
+            result.unreadable += track.unreadable
             if not track or track[-1].recorded_at < position.recorded_at:
                 track.append(position)
             vehicle = vehicles.get(unit_id) or ZeekVehicle(unit_id, unit_id)
-            result.sent += await _send([position_to_observation(p, vehicle, subject_type) for p in track], integration_id)
+            observations = [position_to_observation(p, vehicle, subject_type) for p in track]
+            try:
+                for batch in generate_batches(observations, OBSERVATION_BATCH_SIZE):
+                    if time.monotonic() > send_limit:
+                        result.out_of_time.append(unit_id)
+                        return
+                    await send_observations_to_gundi(observations=list(batch), integration_id=integration_id)
+                    result.sent += len(batch)
+            except Exception as e:  # Keep the other vehicles going; this one stays unmarked.
+                result.failed[unit_id] = f"Gundi didn't accept its positions ({str(e) or type(e).__name__})"
+                logger.exception("Sending history for unit %s to Gundi failed", unit_id)
+                return
             # Saved per vehicle, so a run that stops halfway doesn't load the same history twice.
             last_sent[unit_id] = track[-1].recorded_at.isoformat()
             await state_manager.set_state(integration_id, PULL_OBSERVATIONS, last_sent)
@@ -215,10 +233,17 @@ async def _log_history(integration_id: str, result: HistoryResult, days: int, ve
         reasons = sorted(set(result.failed.values()))
         await _log(
             integration_id,
-            f"Zeek GPS didn't send the history for {_plural(len(result.failed), 'vehicle')} "
-            f"({_names(list(result.failed), vehicles)}) because: {'; '.join(reasons[:3])}",
+            f"History for {_plural(len(result.failed), 'vehicle')} "
+            f"({_names(list(result.failed), vehicles)}) wasn't loaded because: {'; '.join(reasons[:3])}",
             LogLevel.WARNING,
             {"vehicles": _names(list(result.failed), vehicles)},
+        )
+    if result.unreadable:
+        await _log(
+            integration_id,
+            f"Zeek GPS sent {_plural(result.unreadable, 'history position')} with a missing or malformed "
+            "time, location or vehicle, so they weren't sent.",
+            LogLevel.WARNING,
         )
 
 
@@ -278,14 +303,28 @@ async def action_pull_observations(integration, action_config: PullObservationsC
             last_sent[position.unit_id] = position.recorded_at.isoformat()
         await state_manager.set_state(integration_id, PULL_OBSERVATIONS, last_sent)
 
-    missing = [u for u in vehicles if u not in {p.unit_id for p in positions}]
-    if missing:
+    if positions.unreadable:
         await _log(
             integration_id,
-            f"Zeek GPS didn't send a position for {_plural(len(missing), 'vehicle')} "
-            f"({_names(missing, vehicles)}) because they haven't reported a valid location yet.",
-            LogLevel.INFO,
+            f"Zeek GPS sent {_plural(positions.unreadable, 'latest position')} with a missing or malformed "
+            "time, location or vehicle, so they weren't sent.",
+            LogLevel.WARNING,
         )
+
+    # Logged only when the list changes, not on every 10-minute run.
+    reported = {p.unit_id for p in positions}
+    missing = sorted(u for u in vehicles if u not in reported)
+    previous_missing = (await state_manager.get_state(integration_id, PULL_OBSERVATIONS, MISSING_VEHICLES_STATE)).get("units", [])
+    if missing != previous_missing:
+        if missing:
+            await _log(
+                integration_id,
+                f"Zeek GPS didn't send a position for {_plural(len(missing), 'vehicle')} "
+                f"({_names(missing, vehicles)}) because "
+                f"{'it hasn' if len(missing) == 1 else 'they haven'}'t reported a valid location yet.",
+                LogLevel.INFO,
+            )
+        await state_manager.set_state(integration_id, PULL_OBSERVATIONS, {"units": missing}, MISSING_VEHICLES_STATE)
 
     logger.info(
         "Zeek GPS pull for integration %s: %d vehicles, %d latest positions, %d observations sent",

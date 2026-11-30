@@ -169,10 +169,10 @@ async def test_pull_observations_sends_new_positions_once(integration):
     store = {}
 
     async def get_state(integration_id, action_id, source_id="no-source"):
-        return dict(store.get(action_id, {}))
+        return dict(store.get((action_id, source_id), {}))
 
     async def set_state(integration_id, action_id, state, source_id="no-source"):
-        store[action_id] = state
+        store[(action_id, source_id)] = state
 
     send = mock.AsyncMock()
     log = mock.AsyncMock()
@@ -205,12 +205,14 @@ async def test_pull_observations_sends_new_positions_once(integration):
             "event_code": 3,
         },
     }
-    assert store["pull_observations"] == {"UNIT-1": "2026-11-30T17:20:49+00:00"}
-    # First run: the history load and UNIT-2's missing position; second run: UNIT-2 again.
+    assert store[("pull_observations", "no-source")] == {"UNIT-1": "2026-11-30T17:20:49+00:00"}
+    # First run only: the history load and UNIT-2's missing position (logged once, not every run).
     titles = [call.kwargs["title"] for call in log.await_args_list]
-    assert len(titles) == 3
+    assert len(titles) == 2
     assert "for 1 vehicle seen for the first time" in titles[0]
-    assert "for 1 vehicle (BOAT TWO)" in titles[-1]
+    assert titles[-1] == (
+        "Zeek GPS didn't send a position for 1 vehicle (BOAT TWO) because it hasn't reported a valid location yet."
+    )
 
 
 def test_subject_type_is_required_and_suggests_boat():
@@ -292,10 +294,10 @@ async def test_first_run_loads_history_then_only_new_positions(integration):
     store = {}
 
     async def get_state(integration_id, action_id, source_id="no-source"):
-        return dict(store.get(action_id, {}))
+        return dict(store.get((action_id, source_id), {}))
 
     async def set_state(integration_id, action_id, state, source_id="no-source"):
-        store[action_id] = dict(state)
+        store[(action_id, source_id)] = dict(state)
 
     send = mock.AsyncMock()
     pull = inspect.unwrap(handlers.action_pull_observations)
@@ -312,7 +314,7 @@ async def test_first_run_loads_history_then_only_new_positions(integration):
     assert first["observations_sent"] == 3
     sent = [o["recorded_at"] for o in send.await_args_list[0].kwargs["observations"]]
     assert sent == [f"{s}+00:00" for s in (*in_window, latest_stamp)]
-    assert store["pull_observations"] == {"UNIT-1": f"{latest_stamp}+00:00"}
+    assert store[("pull_observations", "no-source")] == {"UNIT-1": f"{latest_stamp}+00:00"}
     assert second["observations_sent"] == 0
 
 
@@ -326,10 +328,10 @@ def test_days_to_load_is_a_slider_from_1_to_7_starting_at_3():
 
 def _pull_patches(replies, send, log, store):
     async def get_state(integration_id, action_id, source_id="no-source"):
-        return dict(store.get(action_id, {}))
+        return dict(store.get((action_id, source_id), {}))
 
     async def set_state(integration_id, action_id, state, source_id="no-source"):
-        store[action_id] = dict(state)
+        store[(action_id, source_id)] = dict(state)
 
     return [
         mock.patch.object(zeekgps_client, "_post", replies),
@@ -352,7 +354,7 @@ async def test_history_out_of_time_is_left_for_a_later_run(integration):
         result = await inspect.unwrap(handlers.action_pull_observations)(integration, PullObservationsConfig(subject_type="boat"))
 
     assert result["observations_sent"] == 0
-    assert store == {}
+    assert ("pull_observations", "no-source") not in store
     warning = next(c.kwargs for c in log.await_args_list if c.kwargs["level"] == handlers.LogLevel.WARNING)
     assert "History for 1 vehicle wasn't loaded in this run" in warning["title"]
     assert warning["data"] == {"vehicles": "BOAT ONE"}
@@ -369,9 +371,9 @@ async def test_history_zeek_error_is_logged_and_retried_later(integration):
         result = await inspect.unwrap(handlers.action_pull_observations)(integration, PullObservationsConfig(subject_type="boat"))
 
     assert result["observations_sent"] == 0
-    assert store == {}
+    assert ("pull_observations", "no-source") not in store
     warning = next(c.kwargs for c in log.await_args_list if c.kwargs["level"] == handlers.LogLevel.WARNING)
-    assert warning["title"].startswith("Zeek GPS didn't send the history for 1 vehicle (BOAT ONE) because: ")
+    assert warning["title"].startswith("History for 1 vehicle (BOAT ONE) wasn't loaded because: ")
     assert "isn't valid XML" in warning["title"]
 
 
@@ -395,3 +397,44 @@ def test_plural_and_names():
     assert handlers._plural(1, "vehicle") == "1 vehicle"
     assert handlers._plural(105443, "position") == "105,443 positions"
     assert handlers._names(list(vehicles), vehicles) == ", ".join(f"BOAT {i}" for i in range(10)) + " and 2 more"
+
+
+@pytest.mark.asyncio
+async def test_unreadable_position_is_skipped_and_counted():
+    bad = POSITIONS.replace(b"</ArrayOfUbicacion>", b"<Ubicacion><Unidad>UNIT-2</Unidad><Fecha>not a date</Fecha></Ubicacion></ArrayOfUbicacion>")
+    with mock.patch.object(zeekgps_client, "_post", fake_post({"UltimasUbicaciones": bad})):
+        positions = await get_latest_positions("123", "LIC-1", "7001", ["UNIT-1", "UNIT-2"])
+    assert [p.unit_id for p in positions] == ["UNIT-1"]
+    assert positions.unreadable == 1
+
+
+def test_fecha_with_seven_fraction_digits_is_read():
+    assert zeekgps_client._parse_utc("2026-11-30T09:45:04.2612045") == datetime(2026, 11, 30, 9, 45, 4, 261204, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_gundi_error_for_one_vehicle_doesnt_stop_the_others(integration):
+    from contextlib import ExitStack
+    two_positions = POSITIONS.replace(
+        b"</ArrayOfUbicacion>",
+        POSITIONS.split(b"<ArrayOfUbicacion", 1)[1].split(b">", 1)[1].replace(b"UNIT-1", b"UNIT-2"),
+    )
+    calls = []
+
+    async def send(observations, integration_id):
+        calls.append(observations[0]["source"])
+        if observations[0]["source"] == "UNIT-1":
+            raise RuntimeError("sensors API is down")
+
+    log, store = mock.AsyncMock(), {}
+    replies = fake_post({"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": two_positions, "Historial": EMPTY_POSITIONS})
+    with ExitStack() as stack:
+        for p in _pull_patches(replies, send, log, store):
+            stack.enter_context(p)
+        result = await inspect.unwrap(handlers.action_pull_observations)(integration, PullObservationsConfig(subject_type="boat"))
+
+    assert sorted(calls) == ["UNIT-1", "UNIT-2"]
+    assert result["observations_sent"] == 1
+    assert list(store[("pull_observations", "no-source")]) == ["UNIT-2"]
+    warning = next(c.kwargs for c in log.await_args_list if c.kwargs["level"] == handlers.LogLevel.WARNING)
+    assert "History for 1 vehicle (BOAT ONE) wasn't loaded because: Gundi didn't accept its positions" in warning["title"]

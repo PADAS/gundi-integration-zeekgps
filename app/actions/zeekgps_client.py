@@ -4,6 +4,8 @@ The service also accepts plain HTTP POST with form fields and answers with
 XML, which is what this client uses. It has no dependency on Gundi code.
 """
 
+import io
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -45,6 +47,13 @@ class ZeekSession:
     client_id: str
     client_name: str
     vehicles: List[ZeekVehicle] = field(default_factory=list)
+
+
+class PositionList(list):
+    """Positions read from a Zeek reply. `unreadable` counts records that were skipped
+    because a field was missing or malformed."""
+
+    unreadable: int = 0
 
 
 @dataclass
@@ -93,9 +102,13 @@ def convert_coordinate(value: int) -> float:
     return sign * (degrees + minutes / 60)
 
 
+# .NET can write up to 7 fractional digits; Python 3.10 reads at most 6.
+_EXTRA_FRACTION = re.compile(r"(\.\d{6})\d+")
+
+
 def _parse_utc(value: str) -> datetime:
     # Zeek sends naive timestamps in UTC, e.g. 2026-11-30T17:20:49.
-    parsed = datetime.fromisoformat(value)
+    parsed = datetime.fromisoformat(_EXTRA_FRACTION.sub(r"\1", value.strip()))
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
@@ -174,13 +187,13 @@ async def get_latest_positions(
     unit_ids: List[str],
     base_url: str = DEFAULT_BASE_URL,
     timeout: float = DEFAULT_TIMEOUT,
-) -> List[ZeekPosition]:
+) -> PositionList:
     """Get the latest position of each unit with one UltimasUbicaciones call.
 
     Units that never reported a valid position are left out of the reply.
     """
     if not unit_ids:
-        return []
+        return PositionList()
     content = await _post(
         base_url,
         "UltimasUbicaciones",
@@ -190,27 +203,38 @@ async def get_latest_positions(
     return _parse_positions(content)
 
 
-def _parse_positions(content: bytes, unit_id: Optional[str] = None) -> List[ZeekPosition]:
-    root = _parse_xml(content)
-    positions = []
-    for location in _iter_local(root, "Ubicacion"):
-        p = _children(location)
-        try:
-            positions.append(
-                ZeekPosition(
-                    unit_id=p.get("Unidad") or unit_id or p["Unidad"],
-                    recorded_at=_parse_utc(p["Fecha"]),
-                    latitude=convert_coordinate(int(p["Latitud"])),
-                    longitude=convert_coordinate(int(p["Longitud"])),
-                    speed=_optional_number(p.get("Velocidad"), float),
-                    heading=_optional_number(p.get("DefOrientacion"), int),
-                    ignition=p.get("Ignicion") or None,
-                    odometer=_optional_number(p.get("defOdometro"), int),
-                    event_code=_optional_number(p.get("GPSIO"), int),
-                )
-            )
-        except (KeyError, ValueError) as e:
-            raise ZeekError(f"Zeek GPS sent a position that can't be read: {e!r}") from e
+def _position(p: Dict[str, str], unit_id: Optional[str]) -> ZeekPosition:
+    return ZeekPosition(
+        unit_id=p.get("Unidad") or unit_id or p["Unidad"],
+        recorded_at=_parse_utc(p["Fecha"]),
+        latitude=convert_coordinate(int(p["Latitud"])),
+        longitude=convert_coordinate(int(p["Longitud"])),
+        speed=_optional_number(p.get("Velocidad"), float),
+        heading=_optional_number(p.get("DefOrientacion"), int),
+        ignition=p.get("Ignicion") or None,
+        odometer=_optional_number(p.get("defOdometro"), int),
+        event_code=_optional_number(p.get("GPSIO"), int),
+    )
+
+
+def _parse_positions(content: bytes, unit_id: Optional[str] = None) -> PositionList:
+    """Read every Ubicacion in a reply, skipping (and counting) unreadable ones.
+
+    Parsed incrementally, so a multi-day history reply (about 4 MB of XML per
+    active vehicle per day) doesn't sit in memory as a whole element tree.
+    """
+    positions = PositionList()
+    try:
+        for _, element in ET.iterparse(io.BytesIO(content), events=("end",)):
+            if _local_name(element.tag) != "Ubicacion":
+                continue
+            try:
+                positions.append(_position(_children(element), unit_id))
+            except (KeyError, ValueError):
+                positions.unreadable += 1
+            element.clear()
+    except ET.ParseError as e:
+        raise ZeekError(f"Zeek GPS sent a reply that isn't valid XML: {e}") from e
     return positions
 
 
@@ -229,7 +253,7 @@ async def get_history(
     end: datetime,
     base_url: str = DEFAULT_BASE_URL,
     timeout: float = DEFAULT_TIMEOUT,
-) -> List[ZeekPosition]:
+) -> PositionList:
     """Get every position one unit reported between start and end (UTC), oldest first."""
     padded_start = (start - HISTORY_WINDOW_PADDING).astimezone(timezone.utc).replace(tzinfo=None)
     padded_end = (end + HISTORY_WINDOW_PADDING).astimezone(timezone.utc).replace(tzinfo=None)
@@ -246,5 +270,7 @@ async def get_history(
         },
         timeout,
     )
-    positions = [p for p in _parse_positions(content, unit_id=unit_id) if start <= p.recorded_at <= end]
-    return sorted(positions, key=lambda p: p.recorded_at)
+    parsed = _parse_positions(content, unit_id=unit_id)
+    positions = PositionList(sorted((p for p in parsed if start <= p.recorded_at <= end), key=lambda p: p.recorded_at))
+    positions.unreadable = parsed.unreadable
+    return positions
