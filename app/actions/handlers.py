@@ -13,6 +13,7 @@ from gundi_core.events import LogLevel
 from app.actions.configurations import (
     AuthenticateConfig,
     PullObservationsConfig,
+    ReloadHistoryConfig,
     get_auth_config,
 )
 from app.actions.core import action_title
@@ -445,3 +446,21 @@ async def action_pull_observations(integration, action_config: PullObservationsC
         "positions_received": len(positions),
         "observations_sent": sent + history.sent,
     }
+
+
+@action_title("Reload History")
+@activity_logger()
+async def action_reload_history(integration, action_config: ReloadHistoryConfig):
+    """Forget which positions were sent, so the next pull loads each vehicle's history again."""
+    integration_id = str(integration.id)
+    if not action_config.confirm:
+        return {"reloaded": False, "message": "Nothing was cleared because Load History Again wasn't ticked."}
+    for source_id in ("no-source", HISTORY_PROGRESS_STATE, MISSING_VEHICLES_STATE):
+        await state_manager.delete_state(integration_id, PULL_OBSERVATIONS, source_id)
+    await log_action_activity(
+        integration_id=integration_id,
+        action_id="reload_history",
+        title="Cleared the saved positions for every vehicle, so the next Fetch Vehicle Positions run loads their history again.",
+        level=LogLevel.INFO,
+    )
+    return {"reloaded": True}

@@ -9,7 +9,7 @@ from unittest import mock
 import pytest
 
 from app.actions import handlers, zeekgps_client
-from app.actions.configurations import AuthenticateConfig, PullObservationsConfig
+from app.actions.configurations import AuthenticateConfig, PullObservationsConfig, ReloadHistoryConfig
 from app.actions.zeekgps_client import (
     ZeekAuthError,
     ZeekError,
@@ -233,7 +233,7 @@ def test_subject_type_is_required_and_suggests_boat():
         PullObservationsConfig(subject_type="")
 
 
-@pytest.mark.parametrize("model", [AuthenticateConfig, PullObservationsConfig])
+@pytest.mark.parametrize("model", [AuthenticateConfig, PullObservationsConfig, ReloadHistoryConfig])
 def test_own_fields_have_title_description_and_example(model):
     properties = model.schema()["properties"]
     own_fields = set(properties) - {"run_on_schedule"}
@@ -249,19 +249,20 @@ def test_own_fields_have_title_description_and_example(model):
     [
         (handlers.action_auth, "Authentication"),
         (handlers.action_pull_observations, "Fetch Vehicle Positions from Zeek GPS"),
+        (handlers.action_reload_history, "Reload History"),
     ],
 )
 def test_actions_have_portal_title(action, title):
     assert action.action_title == title
 
 
-@pytest.mark.parametrize("model", [AuthenticateConfig, PullObservationsConfig])
+@pytest.mark.parametrize("model", [AuthenticateConfig, PullObservationsConfig, ReloadHistoryConfig])
 def test_settings_have_portal_description(model):
     # The portal shows the settings class docstring as the action's description.
     assert len(model.schema()["description"]) > 40
 
 
-@pytest.mark.parametrize("model", [AuthenticateConfig, PullObservationsConfig])
+@pytest.mark.parametrize("model", [AuthenticateConfig, PullObservationsConfig, ReloadHistoryConfig])
 def test_form_order_lists_every_field(model):
     # The portal refuses to draw a form whose ui:order leaves a field out.
     order = model.ui_schema()["ui:order"]
@@ -700,3 +701,30 @@ async def test_vehicle_silent_for_the_whole_window_still_gets_its_latest_positio
     result, _, _ = await _run_pull(integration, replies, store)
     assert result["observations_sent"] == 1
     assert store[("pull_observations", "no-source")] == {"UNIT-1": "2025-11-30T17:20:49+00:00"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirm, cleared", [(True, True), (False, False)])
+async def test_reload_history_clears_saved_state_only_when_confirmed(integration, confirm, cleared):
+    delete = mock.AsyncMock()
+    log = mock.AsyncMock()
+    with mock.patch.object(handlers.state_manager, "delete_state", delete), \
+            mock.patch.object(handlers, "log_action_activity", log):
+        result = await inspect.unwrap(handlers.action_reload_history)(integration, ReloadHistoryConfig(confirm=confirm))
+
+    assert result["reloaded"] is cleared
+    if cleared:
+        assert [c.args[2] for c in delete.await_args_list] == ["no-source", "history-progress", "missing-vehicles"]
+        assert all(c.args[:2] == (str(integration.id), "pull_observations") for c in delete.await_args_list)
+        assert log.await_args.kwargs["title"].startswith("Cleared the saved positions for every vehicle")
+    else:
+        delete.assert_not_awaited()
+
+
+def test_reload_history_is_a_manual_action():
+    from app.actions import action_handlers
+    from app.actions.core import ExecutableActionMixin, PullActionConfiguration
+    _, config_model, _ = action_handlers["reload_history"]
+    assert issubclass(config_model, ExecutableActionMixin)
+    assert not issubclass(config_model, PullActionConfiguration)
+    assert not hasattr(handlers.action_reload_history, "crontab_schedule")
