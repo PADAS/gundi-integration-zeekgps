@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import json
 import uuid
+import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
@@ -9,7 +10,7 @@ from unittest import mock
 import pytest
 
 from app.actions import handlers, zeekgps_client
-from app.actions.configurations import AuthenticateConfig, PullObservationsConfig
+from app.actions.configurations import AuthenticateConfig, PullObservationsConfig, ReloadHistoryConfig
 from app.actions.zeekgps_client import (
     ZeekAuthError,
     ZeekError,
@@ -48,7 +49,7 @@ POSITIONS = b"""<?xml version="1.0" encoding="utf-8"?>
     <Latitud xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">2408964</Latitud>
     <Longitud xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">-11019984</Longitud>
     <Unidad xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">UNIT-1</Unidad>
-    <Fecha xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">2026-11-30T17:20:49</Fecha>
+    <Fecha xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">2025-11-30T17:20:49</Fecha>
     <Velocidad xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">12</Velocidad>
     <GPSIO xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">3</GPSIO>
     <defOdometro xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">16507</defOdometro>
@@ -124,7 +125,7 @@ async def test_get_latest_positions():
     assert len(positions) == 1
     p = positions[0]
     assert p.unit_id == "UNIT-1"
-    assert p.recorded_at == datetime(2026, 11, 30, 17, 20, 49, tzinfo=timezone.utc)
+    assert p.recorded_at == datetime(2025, 11, 30, 17, 20, 49, tzinfo=timezone.utc)
     assert p.latitude == pytest.approx(24.1494)
     assert p.longitude == pytest.approx(-110.333067)
     assert (p.speed, p.heading, p.ignition, p.odometer, p.event_code) == (12.0, 355, "on", 16507, 3)
@@ -156,6 +157,12 @@ async def test_action_auth_reports_refusal():
         result = await handlers.action_auth(None, AuthenticateConfig.parse_obj(AUTH_DATA))
     assert result["valid_credentials"] is False
     assert "status 3" in result["message"]
+
+
+@pytest.fixture(autouse=True)
+def no_history_pause():
+    with mock.patch.object(handlers, "HISTORY_REQUEST_PAUSE", 0):
+        yield
 
 
 @pytest.fixture
@@ -197,7 +204,7 @@ async def test_pull_observations_sends_new_positions_once(integration):
         "source_name": "BOAT ONE",
         "type": "tracking-device",
         "subject_type": "boat",
-        "recorded_at": "2026-11-30T17:20:49+00:00",
+        "recorded_at": "2025-11-30T17:20:49+00:00",
         "location": {"lat": pytest.approx(24.1494), "lon": pytest.approx(-110.333067)},
         "additional": {
             "speed_kmph": 12.0,
@@ -207,7 +214,7 @@ async def test_pull_observations_sends_new_positions_once(integration):
             "event_code": 3,
         },
     }
-    assert store[("pull_observations", "no-source")] == {"UNIT-1": "2026-11-30T17:20:49+00:00"}
+    assert store[("pull_observations", "no-source")] == {"UNIT-1": "2025-11-30T17:20:49+00:00"}
     # First run only: the history load and UNIT-2's missing position (logged once, not every run).
     titles = [call.kwargs["title"] for call in log.await_args_list]
     assert len(titles) == 2
@@ -227,7 +234,7 @@ def test_subject_type_is_required_and_suggests_boat():
         PullObservationsConfig(subject_type="")
 
 
-@pytest.mark.parametrize("model", [AuthenticateConfig, PullObservationsConfig])
+@pytest.mark.parametrize("model", [AuthenticateConfig, PullObservationsConfig, ReloadHistoryConfig])
 def test_own_fields_have_title_description_and_example(model):
     properties = model.schema()["properties"]
     own_fields = set(properties) - {"run_on_schedule"}
@@ -243,19 +250,20 @@ def test_own_fields_have_title_description_and_example(model):
     [
         (handlers.action_auth, "Authentication"),
         (handlers.action_pull_observations, "Fetch Vehicle Positions from Zeek GPS"),
+        (handlers.action_reload_history, "Reload History"),
     ],
 )
 def test_actions_have_portal_title(action, title):
     assert action.action_title == title
 
 
-@pytest.mark.parametrize("model", [AuthenticateConfig, PullObservationsConfig])
+@pytest.mark.parametrize("model", [AuthenticateConfig, PullObservationsConfig, ReloadHistoryConfig])
 def test_settings_have_portal_description(model):
     # The portal shows the settings class docstring as the action's description.
     assert len(model.schema()["description"]) > 40
 
 
-@pytest.mark.parametrize("model", [AuthenticateConfig, PullObservationsConfig])
+@pytest.mark.parametrize("model", [AuthenticateConfig, PullObservationsConfig, ReloadHistoryConfig])
 def test_form_order_lists_every_field(model):
     # The portal refuses to draw a form whose ui:order leaves a field out.
     order = model.ui_schema()["ui:order"]
@@ -287,7 +295,7 @@ async def test_first_run_loads_history_then_only_new_positions(integration):
     in_window = [(now - timedelta(days=d)).replace(tzinfo=None).isoformat() for d in (2, 1)]
     too_old = (now - timedelta(days=5)).replace(tzinfo=None).isoformat()
     latest_stamp = (now - timedelta(minutes=5)).replace(tzinfo=None).isoformat()
-    latest = POSITIONS.replace(b"2026-11-30T17:20:49", latest_stamp.encode())
+    latest = POSITIONS.replace(b"2025-11-30T17:20:49", latest_stamp.encode())
     replies = {
         "AutentificaUsuario": AUTH_OK,
         "UltimasUbicaciones": latest,
@@ -443,7 +451,7 @@ async def test_gundi_error_for_one_vehicle_doesnt_stop_the_others(integration):
 
 
 def test_fecha_with_trailing_z_is_read():
-    assert zeekgps_client._parse_utc("2026-11-30T17:20:49Z") == datetime(2026, 11, 30, 17, 20, 49, tzinfo=timezone.utc)
+    assert zeekgps_client._parse_utc("2025-11-30T17:20:49Z") == datetime(2025, 11, 30, 17, 20, 49, tzinfo=timezone.utc)
 
 
 @pytest.mark.asyncio
@@ -509,7 +517,7 @@ async def _run_pull(integration, replies, store, send=None, log=None, extra=()):
 async def test_stopped_history_saves_progress_and_the_next_run_carries_on(integration):
     stamps = _stamps(range(300, 10, -1))  # 290 points: two batches of 200 and 90
     latest_stamp = _stamps([5])[0]  # read the clock once, so the assertions can't drift past it
-    latest = POSITIONS.replace(b"2026-11-30T17:20:49", latest_stamp.encode())
+    latest = POSITIONS.replace(b"2025-11-30T17:20:49", latest_stamp.encode())
     replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": latest, "Historial": history_reply(*stamps)}
     store = {}
 
@@ -540,7 +548,7 @@ async def test_failing_history_is_given_up_after_three_tries(integration):
     result, send, log = await _run_pull(integration, replies, store)
     # The latest position goes through the regular path, and later runs don't ask for history again.
     assert result["observations_sent"] == 1
-    assert store[("pull_observations", "no-source")] == {"UNIT-1": "2026-11-30T17:20:49+00:00"}
+    assert store[("pull_observations", "no-source")] == {"UNIT-1": "2025-11-30T17:20:49+00:00"}
     assert store[("pull_observations", "history-progress")] == {}
     warning = next(c.kwargs for c in log.await_args_list if c.kwargs["level"] == handlers.LogLevel.WARNING)
     assert warning["title"].startswith("History for 1 vehicle (BOAT ONE) wasn't loaded after 3 tries")
@@ -559,13 +567,13 @@ async def test_failing_history_is_given_up_after_three_tries(integration):
     ],
 )
 def test_impossible_records_are_unreadable(fields):
-    base = {"Unidad": "UNIT-1", "Fecha": "2026-11-30T17:20:49", "Latitud": "2408964", "Longitud": "-11019984"}
+    base = {"Unidad": "UNIT-1", "Fecha": "2025-11-30T17:20:49", "Latitud": "2408964", "Longitud": "-11019984"}
     with pytest.raises(ValueError):
         zeekgps_client._position({**base, **fields}, None)
 
 
 def test_history_record_without_unidad_uses_the_requested_unit():
-    p = zeekgps_client._position({"Fecha": "2026-11-30T17:20:49", "Latitud": "2408964", "Longitud": "-11019984"}, "UNIT-9")
+    p = zeekgps_client._position({"Fecha": "2025-11-30T17:20:49", "Latitud": "2408964", "Longitud": "-11019984"}, "UNIT-9")
     assert p.unit_id == "UNIT-9"
 
 
@@ -660,3 +668,137 @@ async def test_regular_batches_are_saved_one_by_one(integration):
     calls.clear()
     result, _, _ = await _run_pull(integration, replies, store, send=mock.AsyncMock())
     assert result["observations_sent"] == 50
+
+
+@pytest.mark.asyncio
+async def test_empty_history_for_a_vehicle_that_reported_in_the_window_is_retried(integration):
+    latest_stamp = _stamps([5])[0]
+    latest = POSITIONS.replace(b"2025-11-30T17:20:49", latest_stamp.encode())
+    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": latest, "Historial": EMPTY_POSITIONS}
+    store = {}
+    result, send, log = await _run_pull(integration, replies, store)
+
+    # Nothing is sent or marked: the next run asks Zeek for the history again.
+    assert result["observations_sent"] == 0
+    assert ("pull_observations", "no-source") not in store
+    assert store[("pull_observations", "history-progress")] == {"UNIT-1": {"failures": 1}}
+    warning = next(c.kwargs for c in log.await_args_list if c.kwargs["level"] == handlers.LogLevel.WARNING)
+    assert "Zeek GPS returned no history although the vehicle reported at" in warning["title"]
+
+    # A later run where Zeek sends the points loads them.
+    stamps = _stamps([60, 30])
+    replies["Historial"] = history_reply(*stamps)
+    result, send, _ = await _run_pull(integration, replies, store)
+    sent = [o["recorded_at"] for call in send.await_args_list for o in call.kwargs["observations"]]
+    assert sent == [f"{s}+00:00" for s in (*stamps, latest_stamp)]
+    assert store[("pull_observations", "history-progress")] == {}
+
+
+@pytest.mark.asyncio
+async def test_vehicle_silent_for_the_whole_window_still_gets_its_latest_position(integration):
+    # POSITIONS reports in 2025, long before the 3-day window: empty history is expected.
+    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": POSITIONS, "Historial": EMPTY_POSITIONS}
+    store = {}
+    result, _, _ = await _run_pull(integration, replies, store)
+    assert result["observations_sent"] == 1
+    assert store[("pull_observations", "no-source")] == {"UNIT-1": "2025-11-30T17:20:49+00:00"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirm, cleared", [(True, True), (False, False)])
+async def test_reload_history_clears_saved_state_only_when_confirmed(integration, confirm, cleared):
+    pipe = mock.MagicMock()
+    pipe.__aenter__ = mock.AsyncMock(return_value=pipe)
+    pipe.__aexit__ = mock.AsyncMock(return_value=False)
+    pipe.execute = mock.AsyncMock()
+    db_client = mock.MagicMock()
+    db_client.pipeline.return_value = pipe
+    log = mock.AsyncMock()
+    with mock.patch.object(handlers.state_manager, "db_client", db_client), \
+            mock.patch.object(handlers, "log_action_activity", log):
+        result = await inspect.unwrap(handlers.action_reload_history)(integration, ReloadHistoryConfig(confirm=confirm))
+
+    assert result["reloaded"] is cleared
+    if cleared:
+        prefix = f"integration_state.{integration.id}.pull_observations."
+        db_client.pipeline.assert_called_once_with(transaction=True)
+        assert pipe.set.call_args.args[0] == prefix + "reset"
+        assert pipe.delete.call_args.args == tuple(prefix + s for s in ("no-source", "history-progress", "missing-vehicles"))
+        pipe.execute.assert_awaited_once()
+        assert log.await_args.kwargs["title"].startswith("Cleared the saved positions for every vehicle")
+    else:
+        db_client.pipeline.assert_not_called()
+
+
+def test_reload_history_is_a_manual_action():
+    from app.actions import action_handlers
+    from app.actions.core import ExecutableActionMixin, PullActionConfiguration
+    _, config_model, _ = action_handlers["reload_history"]
+    assert issubclass(config_model, ExecutableActionMixin)
+    assert not issubclass(config_model, PullActionConfiguration)
+    assert not hasattr(handlers.action_reload_history, "crontab_schedule")
+
+
+@pytest.mark.asyncio
+async def test_empty_reply_while_resuming_is_retried(integration):
+    """A resumed vehicle that reported after its last sent position can't have an empty history."""
+    sent_until = _stamps([120])[0]
+    latest_stamp = _stamps([5])[0]
+    latest = POSITIONS.replace(b"2025-11-30T17:20:49", latest_stamp.encode())
+    store = {("pull_observations", "history-progress"): {"UNIT-1": {"sent_until": f"{sent_until}+00:00"}}}
+    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": latest, "Historial": EMPTY_POSITIONS}
+    result, send, _ = await _run_pull(integration, replies, store)
+
+    assert result["observations_sent"] == 0
+    assert ("pull_observations", "no-source") not in store
+    assert store[("pull_observations", "history-progress")] == {
+        "UNIT-1": {"sent_until": f"{sent_until}+00:00", "failures": 1}
+    }
+
+
+@pytest.mark.asyncio
+async def test_pull_running_during_reload_history_doesnt_save_old_state(integration):
+    """Reload History clears state while a pull is sending; the pull's later saves are dropped."""
+    stamps = _stamps(range(300, 10, -1))
+    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": POSITIONS, "Historial": history_reply(*stamps)}
+    store = {}
+
+    async def send(observations, integration_id):
+        if len(observations) == 200:
+            # Reload History runs while the first batch is being sent.
+            await inspect.unwrap(handlers.action_reload_history)(integration, ReloadHistoryConfig(confirm=True))
+
+    with mock.patch.object(handlers, "_reset_state", _fake_reset(store)):
+        await _run_pull(integration, replies, store, send=send)
+
+    # Only the reset marker is left: no positions or progress were written back.
+    assert set(store) == {("pull_observations", "reset")}
+
+
+def _fake_reset(store):
+    """Stands in for the Redis transaction: marker and deletes happen in one step."""
+    async def reset(integration_id):
+        store[("pull_observations", "reset")] = {"id": uuid.uuid4().hex}
+        for source_id in ("no-source", "history-progress", "missing-vehicles"):
+            store.pop(("pull_observations", source_id), None)
+    return reset
+
+
+@pytest.mark.asyncio
+async def test_pull_that_reads_state_during_reload_doesnt_restore_it(integration):
+    """Reload History lands between the pull reading the reset marker and reading its state."""
+    latest = POSITIONS.replace(b"2025-11-30T17:20:49", _stamps([5])[0].encode())
+    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": latest}
+    store = {("pull_observations", "no-source"): {"UNIT-1": f"{_stamps([30])[0]}+00:00"}}
+    reset = _fake_reset(store)
+
+    async def get_state(integration_id, action_id, source_id="no-source"):
+        if source_id == "no-source" and ("pull_observations", "reset") not in store:
+            await reset(integration_id)  # the reload runs right before the pull reads its state
+            return {"UNIT-1": f"{_stamps([30])[0]}+00:00"}  # but the pull still got the old map
+        return dict(store.get((action_id, source_id), {}))
+
+    await _run_pull(integration, replies, store, extra=[mock.patch.object(handlers.state_manager, "get_state", get_state)])
+
+    # The pull's reset marker is older than the reload's, so it saved nothing.
+    assert set(store) == {("pull_observations", "reset")}

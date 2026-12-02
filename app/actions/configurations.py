@@ -5,6 +5,7 @@ import pydantic
 from app.actions.core import (
     AuthActionConfiguration,
     ExecutableActionMixin,
+    GenericActionConfiguration,
     PullActionConfiguration,
 )
 from app.services.errors import ConfigurationNotFound
@@ -74,6 +75,21 @@ class PullObservationsConfig(PullActionConfiguration):
 
     ui_global_options = GlobalUISchemaOptions(
         order=["subject_type", "days_to_load", "run_on_schedule"],
+    )
+
+
+class ReloadHistoryConfig(ExecutableActionMixin, GenericActionConfiguration):
+    """Clears what this route remembers about each vehicle, so the next Fetch Vehicle Positions run loads every vehicle's history again for its Days to Load on First Run. Positions EarthRanger already has are sent again with the same times."""
+
+    confirm: bool = FieldWithUIOptions(
+        False,
+        title="Load History Again",
+        description="Tick this, then run the action, to load every vehicle's history again on the next run.",
+        examples=[True],
+    )
+
+    ui_global_options = GlobalUISchemaOptions(
+        order=["confirm"],
     )
 
 
