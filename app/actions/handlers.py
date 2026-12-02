@@ -1,6 +1,7 @@
 """Zeek GPS actions: auth and pull_observations."""
 
 import asyncio
+import json
 import logging
 import time
 import uuid
@@ -154,6 +155,24 @@ async def _save(integration_id: str, state: dict, source_id: str, reset_id: str)
         return False
     await state_manager.set_state(integration_id, PULL_OBSERVATIONS, state, source_id)
     return True
+
+
+def _state_key(integration_id: str, source_id: str) -> str:
+    # Same key format as IntegrationStateManager uses (app/services/state.py).
+    return f"integration_state.{integration_id}.{PULL_OBSERVATIONS}.{source_id}"
+
+
+async def _reset_state(integration_id: str) -> None:
+    """Write a new reset marker and clear the pull's state in one Redis transaction.
+
+    Done as one step so no pull can read the new marker together with the old
+    state: a pull reads the marker before the state, so it either sees both
+    before the reset (and its saves are then refused) or both after it.
+    """
+    async with state_manager.db_client.pipeline(transaction=True) as pipe:
+        pipe.set(_state_key(integration_id, RESET_STATE), json.dumps({"id": uuid.uuid4().hex}))
+        pipe.delete(*(_state_key(integration_id, s) for s in ("no-source", HISTORY_PROGRESS_STATE, MISSING_VEHICLES_STATE)))
+        await pipe.execute()
 
 
 async def _load_history(
@@ -477,10 +496,7 @@ async def action_reload_history(integration, action_config: ReloadHistoryConfig)
     integration_id = str(integration.id)
     if not action_config.confirm:
         return {"reloaded": False, "message": "Nothing was cleared because Load History Again wasn't ticked."}
-    # Mark the reset first, so a pull already running stops saving its old state.
-    await state_manager.set_state(integration_id, PULL_OBSERVATIONS, {"id": uuid.uuid4().hex}, RESET_STATE)
-    for source_id in ("no-source", HISTORY_PROGRESS_STATE, MISSING_VEHICLES_STATE):
-        await state_manager.delete_state(integration_id, PULL_OBSERVATIONS, source_id)
+    await _reset_state(integration_id)
     await log_action_activity(
         integration_id=integration_id,
         action_id="reload_history",

@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import json
 import uuid
+import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
@@ -706,21 +707,27 @@ async def test_vehicle_silent_for_the_whole_window_still_gets_its_latest_positio
 @pytest.mark.asyncio
 @pytest.mark.parametrize("confirm, cleared", [(True, True), (False, False)])
 async def test_reload_history_clears_saved_state_only_when_confirmed(integration, confirm, cleared):
-    delete = mock.AsyncMock()
+    pipe = mock.MagicMock()
+    pipe.__aenter__ = mock.AsyncMock(return_value=pipe)
+    pipe.__aexit__ = mock.AsyncMock(return_value=False)
+    pipe.execute = mock.AsyncMock()
+    db_client = mock.MagicMock()
+    db_client.pipeline.return_value = pipe
     log = mock.AsyncMock()
-    set_state = mock.AsyncMock()
-    with mock.patch.object(handlers.state_manager, "delete_state", delete), \
-            mock.patch.object(handlers.state_manager, "set_state", set_state), \
+    with mock.patch.object(handlers.state_manager, "db_client", db_client), \
             mock.patch.object(handlers, "log_action_activity", log):
         result = await inspect.unwrap(handlers.action_reload_history)(integration, ReloadHistoryConfig(confirm=confirm))
 
     assert result["reloaded"] is cleared
     if cleared:
-        assert [c.args[2] for c in delete.await_args_list] == ["no-source", "history-progress", "missing-vehicles"]
-        assert all(c.args[:2] == (str(integration.id), "pull_observations") for c in delete.await_args_list)
+        prefix = f"integration_state.{integration.id}.pull_observations."
+        db_client.pipeline.assert_called_once_with(transaction=True)
+        assert pipe.set.call_args.args[0] == prefix + "reset"
+        assert pipe.delete.call_args.args == tuple(prefix + s for s in ("no-source", "history-progress", "missing-vehicles"))
+        pipe.execute.assert_awaited_once()
         assert log.await_args.kwargs["title"].startswith("Cleared the saved positions for every vehicle")
     else:
-        delete.assert_not_awaited()
+        db_client.pipeline.assert_not_called()
 
 
 def test_reload_history_is_a_manual_action():
@@ -761,11 +768,37 @@ async def test_pull_running_during_reload_history_doesnt_save_old_state(integrat
             # Reload History runs while the first batch is being sent.
             await inspect.unwrap(handlers.action_reload_history)(integration, ReloadHistoryConfig(confirm=True))
 
-    async def delete_state(integration_id, action_id, source_id="no-source"):
-        store.pop((action_id, source_id), None)
-
-    with mock.patch.object(handlers.state_manager, "delete_state", delete_state):
+    with mock.patch.object(handlers, "_reset_state", _fake_reset(store)):
         await _run_pull(integration, replies, store, send=send)
 
     # Only the reset marker is left: no positions or progress were written back.
+    assert set(store) == {("pull_observations", "reset")}
+
+
+def _fake_reset(store):
+    """Stands in for the Redis transaction: marker and deletes happen in one step."""
+    async def reset(integration_id):
+        store[("pull_observations", "reset")] = {"id": uuid.uuid4().hex}
+        for source_id in ("no-source", "history-progress", "missing-vehicles"):
+            store.pop(("pull_observations", source_id), None)
+    return reset
+
+
+@pytest.mark.asyncio
+async def test_pull_that_reads_state_during_reload_doesnt_restore_it(integration):
+    """Reload History lands between the pull reading the reset marker and reading its state."""
+    latest = POSITIONS.replace(b"2025-11-30T17:20:49", _stamps([5])[0].encode())
+    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": latest}
+    store = {("pull_observations", "no-source"): {"UNIT-1": f"{_stamps([30])[0]}+00:00"}}
+    reset = _fake_reset(store)
+
+    async def get_state(integration_id, action_id, source_id="no-source"):
+        if source_id == "no-source" and ("pull_observations", "reset") not in store:
+            await reset(integration_id)  # the reload runs right before the pull reads its state
+            return {"UNIT-1": f"{_stamps([30])[0]}+00:00"}  # but the pull still got the old map
+        return dict(store.get((action_id, source_id), {}))
+
+    await _run_pull(integration, replies, store, extra=[mock.patch.object(handlers.state_manager, "get_state", get_state)])
+
+    # The pull's reset marker is older than the reload's, so it saved nothing.
     assert set(store) == {("pull_observations", "reset")}
