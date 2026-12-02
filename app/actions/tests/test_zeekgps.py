@@ -708,7 +708,9 @@ async def test_vehicle_silent_for_the_whole_window_still_gets_its_latest_positio
 async def test_reload_history_clears_saved_state_only_when_confirmed(integration, confirm, cleared):
     delete = mock.AsyncMock()
     log = mock.AsyncMock()
+    set_state = mock.AsyncMock()
     with mock.patch.object(handlers.state_manager, "delete_state", delete), \
+            mock.patch.object(handlers.state_manager, "set_state", set_state), \
             mock.patch.object(handlers, "log_action_activity", log):
         result = await inspect.unwrap(handlers.action_reload_history)(integration, ReloadHistoryConfig(confirm=confirm))
 
@@ -728,3 +730,42 @@ def test_reload_history_is_a_manual_action():
     assert issubclass(config_model, ExecutableActionMixin)
     assert not issubclass(config_model, PullActionConfiguration)
     assert not hasattr(handlers.action_reload_history, "crontab_schedule")
+
+
+@pytest.mark.asyncio
+async def test_empty_reply_while_resuming_is_retried(integration):
+    """A resumed vehicle that reported after its last sent position can't have an empty history."""
+    sent_until = _stamps([120])[0]
+    latest_stamp = _stamps([5])[0]
+    latest = POSITIONS.replace(b"2025-11-30T17:20:49", latest_stamp.encode())
+    store = {("pull_observations", "history-progress"): {"UNIT-1": {"sent_until": f"{sent_until}+00:00"}}}
+    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": latest, "Historial": EMPTY_POSITIONS}
+    result, send, _ = await _run_pull(integration, replies, store)
+
+    assert result["observations_sent"] == 0
+    assert ("pull_observations", "no-source") not in store
+    assert store[("pull_observations", "history-progress")] == {
+        "UNIT-1": {"sent_until": f"{sent_until}+00:00", "failures": 1}
+    }
+
+
+@pytest.mark.asyncio
+async def test_pull_running_during_reload_history_doesnt_save_old_state(integration):
+    """Reload History clears state while a pull is sending; the pull's later saves are dropped."""
+    stamps = _stamps(range(300, 10, -1))
+    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": POSITIONS, "Historial": history_reply(*stamps)}
+    store = {}
+
+    async def send(observations, integration_id):
+        if len(observations) == 200:
+            # Reload History runs while the first batch is being sent.
+            await inspect.unwrap(handlers.action_reload_history)(integration, ReloadHistoryConfig(confirm=True))
+
+    async def delete_state(integration_id, action_id, source_id="no-source"):
+        store.pop((action_id, source_id), None)
+
+    with mock.patch.object(handlers.state_manager, "delete_state", delete_state):
+        await _run_pull(integration, replies, store, send=send)
+
+    # Only the reset marker is left: no positions or progress were written back.
+    assert set(store) == {("pull_observations", "reset")}

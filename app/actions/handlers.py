@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List
@@ -54,6 +55,9 @@ HISTORY_SEND_LIMIT = timedelta(minutes=7)
 HISTORY_HARD_STOP = timedelta(minutes=8)
 MISSING_VEHICLES_STATE = "missing-vehicles"
 HISTORY_PROGRESS_STATE = "history-progress"
+# Written by Reload History. A pull checks it before every save, so a pull that
+# was already running when the state was cleared can't write its old state back.
+RESET_STATE = "reset"
 # After this many failed tries a vehicle's history is given up on.
 HISTORY_MAX_TRIES = 3
 # Marks a vehicle whose history was given up on: older than any real position,
@@ -139,6 +143,19 @@ class HistoryResult:
     unreadable: int = 0
 
 
+async def _reset_id(integration_id: str) -> str:
+    return (await state_manager.get_state(integration_id, PULL_OBSERVATIONS, RESET_STATE)).get("id", "")
+
+
+async def _save(integration_id: str, state: dict, source_id: str, reset_id: str) -> bool:
+    """Save pull state unless Reload History ran since this pull started."""
+    if await _reset_id(integration_id) != reset_id:
+        logger.info("Not saving %s for integration %s: Reload History ran during this pull", source_id, integration_id)
+        return False
+    await state_manager.set_state(integration_id, PULL_OBSERVATIONS, state, source_id)
+    return True
+
+
 async def _load_history(
     integration_id: str,
     session: ZeekSession,
@@ -149,6 +166,7 @@ async def _load_history(
     days_to_load: int,
     last_sent: Dict[str, str],
     run_started: float,
+    reset_id: str = "",
 ) -> HistoryResult:
     """Send the recent track of vehicles seen for the first time.
 
@@ -173,11 +191,11 @@ async def _load_history(
 
     async def save_progress() -> None:
         async with write_lock:
-            await state_manager.set_state(integration_id, PULL_OBSERVATIONS, progress, HISTORY_PROGRESS_STATE)
+            await _save(integration_id, progress, HISTORY_PROGRESS_STATE, reset_id)
 
     async def save_last_sent() -> None:
         async with write_lock:
-            await state_manager.set_state(integration_id, PULL_OBSERVATIONS, last_sent)
+            await _save(integration_id, last_sent, "no-source", reset_id)
 
     async def fail(unit_id: str, reason: str) -> None:
         tries = progress.setdefault(unit_id, {}).get("failures", 0) + 1
@@ -216,9 +234,12 @@ async def _load_history(
             finally:
                 await asyncio.sleep(HISTORY_REQUEST_PAUSE)
             result.unreadable += track.unreadable
-            if not track and not sent_until and position.recorded_at >= window_start:
-                # The vehicle reported inside the window, so its history can't be empty:
-                # Zeek sent an empty reply instead of the points.
+            if not track and position.recorded_at >= window_start and (
+                not sent_until or position.recorded_at > sent_until
+            ):
+                # The vehicle reported inside the window (and, when resuming, after the
+                # last position sent), so its history can't be empty: Zeek sent an empty
+                # reply instead of the points.
                 logger.warning("Zeek GPS returned empty history for unit %s, which reported at %s", unit_id, position.recorded_at)
                 await fail(
                     unit_id,
@@ -369,6 +390,7 @@ async def action_pull_observations(integration, action_config: PullObservationsC
         unit_ids=list(vehicles),
     )
 
+    reset_id = await _reset_id(integration_id)
     last_sent = await state_manager.get_state(integration_id, PULL_OBSERVATIONS)
     subject_type = action_config.subject_type.strip()
     first_seen = [p for p in positions if p.unit_id not in last_sent]
@@ -377,7 +399,7 @@ async def action_pull_observations(integration, action_config: PullObservationsC
     if first_seen:
         history = await _load_history(
             integration_id, session, license_key, first_seen, vehicles,
-            subject_type, action_config.days_to_load, last_sent, run_started,
+            subject_type, action_config.days_to_load, last_sent, run_started, reset_id,
         )
         await _log_history(integration_id, history, action_config.days_to_load, vehicles)
 
@@ -402,7 +424,7 @@ async def action_pull_observations(integration, action_config: PullObservationsC
         # make the next run send this one again.
         for position in batch:
             last_sent[position.unit_id] = position.recorded_at.isoformat()
-        await state_manager.set_state(integration_id, PULL_OBSERVATIONS, last_sent)
+        await _save(integration_id, last_sent, "no-source", reset_id)
 
     if positions.unreadable:
         await _log(
@@ -435,7 +457,7 @@ async def action_pull_observations(integration, action_config: PullObservationsC
                 f"{'it hasn' if len(missing) == 1 else 'they haven'}'t reported a valid location yet.",
                 LogLevel.INFO,
             )
-        await state_manager.set_state(integration_id, PULL_OBSERVATIONS, {"units": missing}, MISSING_VEHICLES_STATE)
+        await _save(integration_id, {"units": missing}, MISSING_VEHICLES_STATE, reset_id)
 
     logger.info(
         "Zeek GPS pull for integration %s: %d vehicles, %d latest positions, %d observations sent",
@@ -455,6 +477,8 @@ async def action_reload_history(integration, action_config: ReloadHistoryConfig)
     integration_id = str(integration.id)
     if not action_config.confirm:
         return {"reloaded": False, "message": "Nothing was cleared because Load History Again wasn't ticked."}
+    # Mark the reset first, so a pull already running stops saving its old state.
+    await state_manager.set_state(integration_id, PULL_OBSERVATIONS, {"id": uuid.uuid4().hex}, RESET_STATE)
     for source_id in ("no-source", HISTORY_PROGRESS_STATE, MISSING_VEHICLES_STATE):
         await state_manager.delete_state(integration_id, PULL_OBSERVATIONS, source_id)
     await log_action_activity(
