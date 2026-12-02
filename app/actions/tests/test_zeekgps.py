@@ -48,7 +48,7 @@ POSITIONS = b"""<?xml version="1.0" encoding="utf-8"?>
     <Latitud xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">2408964</Latitud>
     <Longitud xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">-11019984</Longitud>
     <Unidad xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">UNIT-1</Unidad>
-    <Fecha xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">2026-11-30T17:20:49</Fecha>
+    <Fecha xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">2025-11-30T17:20:49</Fecha>
     <Velocidad xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">12</Velocidad>
     <GPSIO xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">3</GPSIO>
     <defOdometro xmlns="http://cmovil.coordenada.info/CMovilRastreoEstaticoWS/">16507</defOdometro>
@@ -124,7 +124,7 @@ async def test_get_latest_positions():
     assert len(positions) == 1
     p = positions[0]
     assert p.unit_id == "UNIT-1"
-    assert p.recorded_at == datetime(2026, 11, 30, 17, 20, 49, tzinfo=timezone.utc)
+    assert p.recorded_at == datetime(2025, 11, 30, 17, 20, 49, tzinfo=timezone.utc)
     assert p.latitude == pytest.approx(24.1494)
     assert p.longitude == pytest.approx(-110.333067)
     assert (p.speed, p.heading, p.ignition, p.odometer, p.event_code) == (12.0, 355, "on", 16507, 3)
@@ -156,6 +156,12 @@ async def test_action_auth_reports_refusal():
         result = await handlers.action_auth(None, AuthenticateConfig.parse_obj(AUTH_DATA))
     assert result["valid_credentials"] is False
     assert "status 3" in result["message"]
+
+
+@pytest.fixture(autouse=True)
+def no_history_pause():
+    with mock.patch.object(handlers, "HISTORY_REQUEST_PAUSE", 0):
+        yield
 
 
 @pytest.fixture
@@ -197,7 +203,7 @@ async def test_pull_observations_sends_new_positions_once(integration):
         "source_name": "BOAT ONE",
         "type": "tracking-device",
         "subject_type": "boat",
-        "recorded_at": "2026-11-30T17:20:49+00:00",
+        "recorded_at": "2025-11-30T17:20:49+00:00",
         "location": {"lat": pytest.approx(24.1494), "lon": pytest.approx(-110.333067)},
         "additional": {
             "speed_kmph": 12.0,
@@ -207,7 +213,7 @@ async def test_pull_observations_sends_new_positions_once(integration):
             "event_code": 3,
         },
     }
-    assert store[("pull_observations", "no-source")] == {"UNIT-1": "2026-11-30T17:20:49+00:00"}
+    assert store[("pull_observations", "no-source")] == {"UNIT-1": "2025-11-30T17:20:49+00:00"}
     # First run only: the history load and UNIT-2's missing position (logged once, not every run).
     titles = [call.kwargs["title"] for call in log.await_args_list]
     assert len(titles) == 2
@@ -287,7 +293,7 @@ async def test_first_run_loads_history_then_only_new_positions(integration):
     in_window = [(now - timedelta(days=d)).replace(tzinfo=None).isoformat() for d in (2, 1)]
     too_old = (now - timedelta(days=5)).replace(tzinfo=None).isoformat()
     latest_stamp = (now - timedelta(minutes=5)).replace(tzinfo=None).isoformat()
-    latest = POSITIONS.replace(b"2026-11-30T17:20:49", latest_stamp.encode())
+    latest = POSITIONS.replace(b"2025-11-30T17:20:49", latest_stamp.encode())
     replies = {
         "AutentificaUsuario": AUTH_OK,
         "UltimasUbicaciones": latest,
@@ -443,7 +449,7 @@ async def test_gundi_error_for_one_vehicle_doesnt_stop_the_others(integration):
 
 
 def test_fecha_with_trailing_z_is_read():
-    assert zeekgps_client._parse_utc("2026-11-30T17:20:49Z") == datetime(2026, 11, 30, 17, 20, 49, tzinfo=timezone.utc)
+    assert zeekgps_client._parse_utc("2025-11-30T17:20:49Z") == datetime(2025, 11, 30, 17, 20, 49, tzinfo=timezone.utc)
 
 
 @pytest.mark.asyncio
@@ -509,7 +515,7 @@ async def _run_pull(integration, replies, store, send=None, log=None, extra=()):
 async def test_stopped_history_saves_progress_and_the_next_run_carries_on(integration):
     stamps = _stamps(range(300, 10, -1))  # 290 points: two batches of 200 and 90
     latest_stamp = _stamps([5])[0]  # read the clock once, so the assertions can't drift past it
-    latest = POSITIONS.replace(b"2026-11-30T17:20:49", latest_stamp.encode())
+    latest = POSITIONS.replace(b"2025-11-30T17:20:49", latest_stamp.encode())
     replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": latest, "Historial": history_reply(*stamps)}
     store = {}
 
@@ -540,7 +546,7 @@ async def test_failing_history_is_given_up_after_three_tries(integration):
     result, send, log = await _run_pull(integration, replies, store)
     # The latest position goes through the regular path, and later runs don't ask for history again.
     assert result["observations_sent"] == 1
-    assert store[("pull_observations", "no-source")] == {"UNIT-1": "2026-11-30T17:20:49+00:00"}
+    assert store[("pull_observations", "no-source")] == {"UNIT-1": "2025-11-30T17:20:49+00:00"}
     assert store[("pull_observations", "history-progress")] == {}
     warning = next(c.kwargs for c in log.await_args_list if c.kwargs["level"] == handlers.LogLevel.WARNING)
     assert warning["title"].startswith("History for 1 vehicle (BOAT ONE) wasn't loaded after 3 tries")
@@ -559,13 +565,13 @@ async def test_failing_history_is_given_up_after_three_tries(integration):
     ],
 )
 def test_impossible_records_are_unreadable(fields):
-    base = {"Unidad": "UNIT-1", "Fecha": "2026-11-30T17:20:49", "Latitud": "2408964", "Longitud": "-11019984"}
+    base = {"Unidad": "UNIT-1", "Fecha": "2025-11-30T17:20:49", "Latitud": "2408964", "Longitud": "-11019984"}
     with pytest.raises(ValueError):
         zeekgps_client._position({**base, **fields}, None)
 
 
 def test_history_record_without_unidad_uses_the_requested_unit():
-    p = zeekgps_client._position({"Fecha": "2026-11-30T17:20:49", "Latitud": "2408964", "Longitud": "-11019984"}, "UNIT-9")
+    p = zeekgps_client._position({"Fecha": "2025-11-30T17:20:49", "Latitud": "2408964", "Longitud": "-11019984"}, "UNIT-9")
     assert p.unit_id == "UNIT-9"
 
 
@@ -660,3 +666,37 @@ async def test_regular_batches_are_saved_one_by_one(integration):
     calls.clear()
     result, _, _ = await _run_pull(integration, replies, store, send=mock.AsyncMock())
     assert result["observations_sent"] == 50
+
+
+@pytest.mark.asyncio
+async def test_empty_history_for_a_vehicle_that_reported_in_the_window_is_retried(integration):
+    latest_stamp = _stamps([5])[0]
+    latest = POSITIONS.replace(b"2025-11-30T17:20:49", latest_stamp.encode())
+    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": latest, "Historial": EMPTY_POSITIONS}
+    store = {}
+    result, send, log = await _run_pull(integration, replies, store)
+
+    # Nothing is sent or marked: the next run asks Zeek for the history again.
+    assert result["observations_sent"] == 0
+    assert ("pull_observations", "no-source") not in store
+    assert store[("pull_observations", "history-progress")] == {"UNIT-1": {"failures": 1}}
+    warning = next(c.kwargs for c in log.await_args_list if c.kwargs["level"] == handlers.LogLevel.WARNING)
+    assert "Zeek GPS returned no history although the vehicle reported at" in warning["title"]
+
+    # A later run where Zeek sends the points loads them.
+    stamps = _stamps([60, 30])
+    replies["Historial"] = history_reply(*stamps)
+    result, send, _ = await _run_pull(integration, replies, store)
+    sent = [o["recorded_at"] for call in send.await_args_list for o in call.kwargs["observations"]]
+    assert sent == [f"{s}+00:00" for s in (*stamps, latest_stamp)]
+    assert store[("pull_observations", "history-progress")] == {}
+
+
+@pytest.mark.asyncio
+async def test_vehicle_silent_for_the_whole_window_still_gets_its_latest_position(integration):
+    # POSITIONS reports in 2025, long before the 3-day window: empty history is expected.
+    replies = {"AutentificaUsuario": AUTH_OK, "UltimasUbicaciones": POSITIONS, "Historial": EMPTY_POSITIONS}
+    store = {}
+    result, _, _ = await _run_pull(integration, replies, store)
+    assert result["observations_sent"] == 1
+    assert store[("pull_observations", "no-source")] == {"UNIT-1": "2025-11-30T17:20:49+00:00"}

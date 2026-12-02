@@ -39,7 +39,10 @@ state_manager = IntegrationStateManager()
 OBSERVATION_BATCH_SIZE = 200
 PULL_OBSERVATIONS = "pull_observations"
 # How many vehicles get their history loaded at the same time on a first run.
-HISTORY_CONCURRENCY = 5
+HISTORY_CONCURRENCY = 2
+# Pause after each history request. Zeek answered a burst of 125 requests within
+# a second with empty replies, while the same requests spaced out returned points.
+HISTORY_REQUEST_PAUSE = 1.0
 # Vehicles whose history hasn't started by then are left for a later run, which
 # keeps a first run well inside the runner's 9-minute limit per action.
 HISTORY_TIME_BUDGET = timedelta(minutes=5)
@@ -209,7 +212,19 @@ async def _load_history(
                 logger.warning("Zeek GPS didn't send the history for unit %s: %r", unit_id, e)
                 await fail(unit_id, str(e) or type(e).__name__)
                 return
+            finally:
+                await asyncio.sleep(HISTORY_REQUEST_PAUSE)
             result.unreadable += track.unreadable
+            if not track and not sent_until and position.recorded_at >= window_start:
+                # The vehicle reported inside the window, so its history can't be empty:
+                # Zeek sent an empty reply instead of the points.
+                logger.warning("Zeek GPS returned empty history for unit %s, which reported at %s", unit_id, position.recorded_at)
+                await fail(
+                    unit_id,
+                    f"Zeek GPS returned no history although the vehicle reported at "
+                    f"{position.recorded_at:%Y-%m-%d %H:%M} UTC",
+                )
+                return
             if not track or track[-1].recorded_at < position.recorded_at:
                 track.append(position)
             if sent_until:
