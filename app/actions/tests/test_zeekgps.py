@@ -660,3 +660,9 @@ async def test_regular_batches_are_saved_one_by_one(integration):
     calls.clear()
     result, _, _ = await _run_pull(integration, replies, store, send=mock.AsyncMock())
     assert result["observations_sent"] == 50
+
+
+def test_type_description_defaults_to_the_portal_text():
+    from app import settings
+
+    assert settings.INTEGRATION_TYPE_DESCRIPTION == "Vehicle and boat GPS locations and metadata from Zeek GPS."
